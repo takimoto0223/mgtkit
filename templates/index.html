@@ -93,6 +93,24 @@
   pre.detailtext { background: #f8f9fb; border: 1px solid #dde; padding: 8px;
                    font-size: 12px; overflow: auto; max-height: 400px;
                    white-space: pre-wrap; }
+  /* 検定表の検定比クリック → そのケースの検定詳細文 (別枠) */
+  td.rclick { cursor: pointer; }
+  td.rclick:hover { outline: 2px solid #2b6cb0; outline-offset: -2px; }
+  #cdet_dlg { position: fixed; inset: 0; background: rgba(30,40,55,.45);
+              display: none; z-index: 90; align-items: center;
+              justify-content: center; }
+  #cdet_dlg.show { display: flex; }
+  #cdet_box { background: #fff; border-radius: 6px; width: min(920px, 94vw);
+              max-height: 88vh; display: flex; flex-direction: column;
+              box-shadow: 0 6px 28px rgba(0,0,0,.3); }
+  #cdet_head { display: flex; align-items: center; gap: 8px;
+               padding: 8px 12px; border-bottom: 1px solid #ccd; }
+  #cdet_title { flex: 1; font-weight: bold; color: #2b4a6f; font-size: 13px;
+                padding: 2px 6px; border-radius: 3px; }
+  #cdet_title.ng { background: #f6c8c4; color: #7a1c12; }
+  #cdet_title.warn { background: #fbe9b8; color: #5c4a08; }
+  #cdet_body { margin: 0; padding: 10px 14px; overflow: auto; flex: 1;
+               font-size: 12px; white-space: pre-wrap; background: #f8f9fb; }
   .cell-ele { display: block; font-size: 10px; color: #667; }
   .dl { margin-left: 10px; font-size: 12px; }
   .hint { color: #778; font-size: 12px; }
@@ -654,7 +672,7 @@
     <div id="check_wood_box"></div>
     <div id="check_rc_box"></div>
     <details class="adv">
-      <summary>詳細設定 (座屈長・応力割増・かぶり厚・板応力度)</summary>
+      <summary>詳細設定 (座屈長・応力割増・かぶり厚・板応力度・RC柱許容曲げ)</summary>
       <div class="row">
         <label class="inline">座屈長 select_length
           <select id="c_select_length">
@@ -702,6 +720,30 @@
             <option value="0">考慮しない</option></select></label>
         <span class="hint">用途「板・壁の応力度検定」のときのみ使用
           (MATLAB版既定 1.0/考慮する)</span>
+      </div>
+      <div class="row">
+        <label class="inline"><input type="checkbox" id="c_rc_column_nm_legacy">
+          〜2026年12月のRC柱・壁の断面算定</label>
+        <span class="hint">チェックなし (既定) は直したあとの正しい計算。
+          チェックすると 2026年12月までの計算に戻ります (過去の計算書と数字を合わせたいとき用)。
+          戻るのは次の 7 点: (1) 許容曲げ (軸力＋曲げ) を、鉄筋とコンクリートの応力を
+          別々に基準化する式で求める (平面保持の計算より数%〜2割ほど大きく出ることが多い)。
+          対象は矩形のRC柱 (テーパー含む)・RC壁柱 (配筋の無いRC断面、板壁)・RM柱・SRC柱のRC部分。
+          (2) シングル配筋の壁 (配筋の無いRC断面) で、せん断の横筋を 2 本、
+          面外曲げの縦筋を両面に 1 列ずつあるものとして数える (鉄筋を 2 倍に数える)。
+          (3) 壁 (配筋の無いRC断面) の縦筋の本数 (「径とピッチから自動」のとき) を、
+          壁長から壁厚を引いた長さをピッチで割って数える
+          (壁厚に比べて壁長が短い壁は、ピッチによらず壁長方向 4 か所に固定)。(4) 壁の
+          面内曲げの縦筋は壁の両端から壁厚/2 より内側に並べる
+          (修正後は、壁端から かぶり＋横筋の最外径＋横筋の折曲げ内法半径 の位置から並べる)。
+          (5) コンクリートの許容せん断応力度を min(Fc/30, 0.5+Fc/100) で求める
+          (RC規準は 0.49+Fc/100。Fc が 21 を超えると約 1% 大きい。RC梁・柱・壁のほか、
+          同じ値を使う SRC・PC・杭・RC板要素のせん断にも効く)。
+          (6) ウルボン (あばら筋・帯筋の径に D41・D51 を入力) の断面積を、U10.7 は D10 の 71.3mm2、
+          U12.6 は D13 の 127mm2 とする (修正後はカタログの公称断面積 90・125mm2。
+          検定詳細の規定の行も D10・D13 の表記に戻る)。
+          (7) RC梁・RM梁・PC梁のあばら筋 (ピッチ・本数) を、常に i端 の入力値で 3 点とも検定する
+          (修正後は、検定点ごとに i端・中央・j端 の入力値に切り替える)</span>
       </div>
     </details>
     <details class="adv" id="pc_box">
@@ -1019,6 +1061,14 @@
 
 </main>
 <div id="overlay"><div class="spinner"></div><p>実行中...</p></div>
+<div id="cdet_dlg" onclick="if (event.target === this) cellTextClose()">
+  <div id="cdet_box">
+    <div id="cdet_head"><span id="cdet_title"></span>
+      <button class="sub" onclick="cellTextCopy(this)">コピー</button>
+      <button class="sub" onclick="cellTextClose()">閉じる</button></div>
+    <pre id="cdet_body"></pre>
+  </div>
+</div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
