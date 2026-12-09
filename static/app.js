@@ -2179,6 +2179,8 @@ function buildCheckReq() {
     pl_long: +$('c_pl_long').value,
     tr_long: +$('c_tr_long').value,
     pile_cover: +$('c_pile_cover').value,
+    // RC柱・壁の断面算定: チェックありで 2026年12月までの計算 (既定は修正後)
+    rc_column_nm_legacy: $('c_rc_column_nm_legacy').checked,
     src_cover: +$('c_src_cover').value};
   _reqPos(req.src_cover, 'SRCコンクリートかぶり厚');
   _reqPos(req.pile_cover, 'RC杭かぶり厚');
