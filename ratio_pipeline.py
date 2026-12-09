@@ -55,6 +55,7 @@ from .mgt import (
     mgtopen_unit_2015, node_index_get, mgtopen_RCbeam, mgtopen_RCcolumn,
     mgtopen_SRCbeam, mgtopen_SRCcolumn,
     mgtopen_thickness, mgtopen_plate, mgtopen_wall, mgtopen_RCwall,
+    mgtopen_tsgroup,
 )
 from .section import mgtopen_section
 from .alst import ALST_S
@@ -66,6 +67,8 @@ from .w_check import (
 from .rc_check import (RC_ratio_analysis, rcw_input_row, RC4_YOSE_FIX,
                        RCSR_NMZ_FIX)
 from .src_check import SRC_ratio_analysis, SRCcolumn_ALNM, SRCbeam_ALM
+from .rc_check import set_rc_column_core  # RC柱の軸鉄筋 (2026-12-08)
+from .rc_check import set_rc_column_nm_legacy  # RC柱の許容曲げの修正 (2026-12-08)
 # 未検証エンジン(杭/PC/RM/CFT/板/壁)の使用検知 → 実行時注記
 UNVERIFIED_NOTE = {'hit': set()}
 
@@ -208,6 +211,123 @@ def sectionget2(section_info, section_no):
     return np.concatenate((
         [section_no], tbl[section_index2 - 1, 1:tbl.shape[1]],
         [section_index1, section_index2]))
+
+
+# ===========================================================================
+# テーパー断面グループ (*TS-GROUP) の考慮。MATLAB原典には無い処理
+# ===========================================================================
+
+def taper_group_positions(ts_groups, element, node):
+    """テーパー断面グループ内の各要素のi端・j端の位置を求める.
+
+    MIDASのテーパー断面グループは、一続きの要素列の先頭のi端から末尾の
+    j端までで1本のテーパーを作る。mgtの要素リストは番号順の集合なので、
+    並びは節点のつながり (前の要素のj端 = 次の要素のi端) から求める。
+
+    戻り値: (pos, notes)
+      pos:   dict {要素番号(int): (ti, tj)}。グループ全長に対するi端・j端の
+             位置 (先頭のi端=0、末尾のj端=1)
+      notes: 考慮できなかったグループの注記 (list of str)。そのグループの
+             要素は pos に入らず、従来どおり要素1本ごとのテーパーとして扱う
+    """
+    pos = {}
+    notes = []
+    element = np.asarray(element, dtype=float)
+    node = np.asarray(node, dtype=float)
+    for g in ts_groups or []:
+        head = 'テーパー断面グループ「%s」は' % g.get('name', '')
+        tail = 'ため考慮せず、要素ごとのテーパーとして検定しました'
+        ids = [int(e) for e in np.asarray(g.get('elements', [])).ravel()]
+        if not ids:
+            continue
+        if g.get('zvar', 'LINEAR') != 'LINEAR' or \
+                g.get('yvar', 'LINEAR') not in ('LINEAR', ''):
+            notes.append(head + '断面の変化が線形 (LINEAR) でない' + tail)
+            continue
+        rows = [find_index(element[:, 0], e) for e in ids]
+        if -1 in rows:
+            notes.append(head + '梁要素でない要素を含む' + tail)
+            continue
+        if len({float(element[r, 2]) for r in rows}) != 1:
+            notes.append(head + '断面番号の違う要素を含む' + tail)
+            continue
+        ni = {e: float(element[r, 3]) for e, r in zip(ids, rows)}
+        nj = {e: float(element[r, 4]) for e, r in zip(ids, rows)}
+        by_i = {}
+        for e in ids:
+            by_i.setdefault(ni[e], []).append(e)
+        starts = [e for e in ids if ni[e] not in set(nj.values())]
+        chain = []
+        if len(starts) == 1 and all(len(v) == 1 for v in by_i.values()):
+            e = starts[0]
+            while e is not None and e not in chain:
+                chain.append(e)
+                nxt = by_i.get(nj[e])
+                e = nxt[0] if nxt else None
+        if len(chain) != len(ids):
+            notes.append(head + '要素がi端→j端の向きで一続きになっていない' + tail)
+            continue
+        lens = []
+        for e in chain:
+            a = find_index(node[:, 0], ni[e])
+            b = find_index(node[:, 0], nj[e])
+            if a == -1 or b == -1:
+                lens = None
+                break
+            lens.append(float(np.linalg.norm(node[a, 1:4] - node[b, 1:4])))
+        if not lens or sum(lens) <= 0:
+            notes.append(head + '要素の長さが求められない' + tail)
+            continue
+        cum = np.concatenate([[0.0], np.cumsum(lens)]) / sum(lens)
+        for k, e in enumerate(chain):
+            pos[e] = (float(cum[k]), float(cum[k + 1]))
+    return pos, notes
+
+
+def taper_group_rebar_rows(ti, tj, tol=1e-6):
+    """テーパー断面グループ内の要素の検定点ごとに、使う配筋の行を決める.
+
+    ユーザー承認による原典(MATLAB)からの変更 2026-12-08 (MATLAB原典には無い処理)。
+    グループ全長 L に対する検定点の位置で配筋ゾーンを決める:
+      0 〜 L/4      i端の配筋 (行0)
+      L/4 〜 3L/4   中央の配筋 (行1)
+      3L/4 〜 L     j端の配筋 (行2)
+    境界 (L/4・3L/4) ちょうどの検定点は端部 (i端・j端) の配筋とする。
+    「部材長の扱い」(要素単位・結合部材単位) の設定によらず適用する。
+    i端 = グループの先頭要素のi端側 (テーパー断面の i端寸法の側)。
+
+    ti, tj: 要素のi端・j端の位置 (taper_group_positions の戻り値)
+    戻り値: [i端, 中央, j端] の検定点が使う配筋行 (0始まり)
+    """
+    def _zone(t):
+        if t <= 0.25 + tol:
+            return 0
+        if t >= 0.75 - tol:
+            return 2
+        return 1
+    return [_zone(ti), _zone(0.5 * (ti + tj)), _zone(tj)]
+
+
+def taper_group_sectionsize(sectionsize, ti, tj):
+    """テーパー断面の寸法を、テーパー断面グループ内の位置で補間する.
+
+    sectionsize: sectionget の戻り値から断面番号を除いたもの
+                 [i端寸法..., j端寸法..., 断面形式コード, index]
+                 (コード 11=テーパーH: 7寸法ずつ / 12=テーパー中実角: [H, B] ずつ)
+    ti, tj:      要素のi端・j端の位置 (グループ全長に対する比)
+    断面定義の「i端寸法→j端寸法」をグループ全長にわたる線形変化とみなし、
+    要素のi端・j端の寸法に置き換えた配列を返す (テーパー以外はそのまま)。
+    """
+    sectionsize = np.array(sectionsize, dtype=float, copy=True)
+    code = sectionsize[sectionsize.size - 2]
+    h = {11: 7, 12: 2}.get(int(code))
+    if h is None or sectionsize.size < 2 * h + 2:
+        return sectionsize
+    a = sectionsize[0:h].copy()
+    b = sectionsize[h:2 * h].copy()
+    sectionsize[0:h] = a + (b - a) * ti
+    sectionsize[h:2 * h] = a + (b - a) * tj
+    return sectionsize
 
 
 # ===========================================================================
@@ -1652,8 +1772,15 @@ def run_steel_check(mgt_path, beam_stress_path, truss_stress_path=None,
                     w_panel_co=None, rc_params=None, src_cover=40.0,
                     pile_cover=100.0, pc_params=None,
                     wall_stress_path=None, plate_stress_path=None,
-                    plate_up=1.0, pl_long=None, w_size_adjust=True):
+                    plate_up=1.0, pl_long=None, w_size_adjust=True,
+                    rc_column_nm_legacy=False):
     """MIDAS mgt + 応力txt から鉄骨・木造の断面検定を実行する.
+
+    rc_column_nm_legacy: True なら RC柱・壁の断面算定を 2026年12月までの計算
+      (原典どおり) で行う。既定 False = 直したあとの計算。対象は
+      RC柱 (矩形)・RC壁柱・RM柱・SRC柱のRC部分の許容曲げ (平面保持に修正。
+      原典バグ修正 2026-12-08: rc_check.RC4_NM_FIX) と、シングル配筋の壁の
+      せん断・面外曲げ (鉄筋を 2 倍に数えていたのを修正。rc_check.RCW_SINGLE)。
 
     (関数名は従来のまま run_steel_check だが、対象は鉄骨に加えて
      木造 material 2列目=10 の梁要素 (W_ratio_analysis: 中実角/中実丸) と
@@ -1699,9 +1826,10 @@ def run_steel_check(mgt_path, beam_stress_path, truss_stress_path=None,
       rc_params           RC検定の設定 (MIDASratioplot_fig.m のRC入力
                           ダイアログ群の引数化)。dict:
                             'rcw': {断面番号: {'mode':1(径とピッチ指定)|
-                                    2(端部補強筋指定), 'sd':2(ダブル)|1(シングル),
+                                    2(端部補強筋指定), 'sd':2(ダブル)|1(シングル)|3・4(3列・4列),
                                     'v_di','v_pitch','h_di','h_pitch',
-                                    'num_rebar'(mode2の片側本数)}}
+                                    'num_rebar'(mode2の片側本数),
+                                    'row_pos'(4列配筋の内側の列の位置。壁面から mm、0=等間隔)}}
                                     → RCW_input.m 相当で RCWcolumns を組立て
                             'rcg': {断面番号: 17列配筋行} 梁として配筋指定
                                     (RCG_input.m 相当。i端/中央/j端同一配筋で
@@ -1710,6 +1838,14 @@ def run_steel_check(mgt_path, beam_stress_path, truss_stress_path=None,
                                     'h_num'}} 柱として配筋指定 (RCC_input.m
                                     相当で RCcolumns へ追加合流。RC柱検定は
                                     未移植のため検定到達時は明示エラー)
+                            'rccore': {断面番号: {'nx','ny','di','sd','pos'}}
+                                    RC柱の軸鉄筋 (SS7の芯鉄筋)。主筋の内側の
+                                    一回りで、本数X・Yは1辺あたり (隅は共有)、
+                                    pos は柱面から鉄筋中心までの距離mm。
+                                    矩形柱の許容曲げと軸方向の許容耐力に考慮
+                                    (rc_check.RC_COLUMN_CORE 参照。ユーザー
+                                    承認による原典からの変更 2026-12-08)。
+                                    指定が無ければ従来と同じ結果
                             'wall_cover'/'beam_cover'/'column_cover': かぶり
                                     (既定40 = inputdlgの既定値)
                             'method_rcw': 1端部のみ/2縦筋のみ/3端部+縦筋
@@ -1816,6 +1952,27 @@ def run_steel_check(mgt_path, beam_stress_path, truss_stress_path=None,
                                                      dtype=float)])
         else:
             RCcolumns = np.asarray(_rcc_rows, dtype=float)
+    # RC柱・壁の断面算定の切替 (原典バグ修正 2026-12-08: rc_check の RC4_NM_FIX・RCW_SINGLE)。
+    # 実行ごとに入れ直す (前の実行の設定を残さない)
+    set_rc_column_nm_legacy(rc_column_nm_legacy)
+    # RC柱の軸鉄筋 (SS7の芯鉄筋。ユーザー承認による原典からの変更 2026-12-08:
+    # rc_check.RC_COLUMN_CORE)。柱の配筋 (mgt の *REBAR-COLUMN か上の 'rcc')
+    # がある断面だけ受け付け、それ以外は注記を出して使わない。
+    # 指定が無い実行では空に戻す (前の実行の設定を残さない)
+    _rccore = {}
+    _col_secs = (set(int(v) for v in np.atleast_2d(
+        np.asarray(RCcolumns, dtype=float))[:, 0])
+        if np.asarray(RCcolumns).size else set())
+    for sec_no_key in sorted(rc_params.get('rccore') or {}, key=float):
+        c = rc_params['rccore'][sec_no_key]
+        if int(float(sec_no_key)) not in _col_secs:
+            print('注記: 断面%g は柱の配筋が無いため、軸鉄筋の指定は使いません'
+                  % float(sec_no_key))
+            continue
+        _rccore[int(float(sec_no_key))] = [
+            float(c['nx']), float(c['ny']), float(c['di']),
+            float(c['sd']), float(c['pos'])]
+    set_rc_column_core(_rccore)
     rcw_settings = rc_params.get('rcw') or {}
     RCWcolumns = []
     _sb_table = sections[2] if (len(sections) > 2 and sections[2] is not None
@@ -1839,13 +1996,26 @@ def run_steel_check(mgt_path, beam_stress_path, truss_stress_path=None,
             if int(s.get('mode', 1)) == 2 and _va > 0:
                 print('注意: 端部補強筋指定 (mode2) では縦筋の交互は'
                       '面内NMに反映されません (横筋の交互のみ有効)')
+        if int(s.get('sd', 2)) >= 3:
+            # 原典に無い拡張 (rc_check の RCW_ROWS)
+            _rp = float(s.get('row_pos', 0) or 0)
+            print('注記: 断面%s のRC壁を %d列配筋 として算定します (縦筋・横筋とも'
+                  '壁厚方向に %d 列。面内曲げと軸方向の許容耐力は縦筋の本数が'
+                  '列数ぶん、面外曲げは%s、せん断は横筋が列数ぶん。'
+                  '原典はダブル配筋まで)'
+                  % ('%g' % float(sec_no_key), int(s.get('sd', 2)),
+                     int(s.get('sd', 2)),
+                     ('内側の列を壁面から %gmm に配置' % _rp)
+                     if (int(s.get('sd', 2)) == 4 and _rp > 0)
+                     else '列を壁厚方向に等間隔に配置'))
         RCWcolumns.append(rcw_input_row(
             float(sec_no_key), _sb_table,
             int(s.get('mode', 1)), int(s.get('sd', 2)),
             float(s.get('v_di', 10)), float(s.get('v_pitch', 200)),
             float(s.get('h_di', 10)), float(s.get('h_pitch', 200)),
             num_rebar=float(s.get('num_rebar', 2)),
-            v_di_alt=_va, h_di_alt=_ha))
+            v_di_alt=_va, h_di_alt=_ha,
+            row_pos=float(s.get('row_pos', 0) or 0)))
     if RCWcolumns:
         RCWcolumns = np.asarray(RCWcolumns, dtype=float)
     else:
@@ -2094,6 +2264,13 @@ def run_steel_check(mgt_path, beam_stress_path, truss_stress_path=None,
     maxratios_text = [[[] for _ in range(check_case_num)]
                       for _ in range(num_section + num_thick)]
 
+    # ---- テーパー断面グループ (*TS-GROUP) ----
+    # グループ内の要素は、グループ全長で1本のテーパーとして断面を補間する
+    taper_pos, taper_notes = taper_group_positions(
+        mgtopen_tsgroup(mgt_path), element, node)
+    for _note in taper_notes:
+        print('mgt記述の注意: ' + _note)
+
     # ---- 分割部材の一括表示オプション ----
     unit_element = mgtopen_unit_2015(mgt_path, element, node)
     for iunit in range(len(unit_element)):
@@ -2193,6 +2370,15 @@ def run_steel_check(mgt_path, beam_stress_path, truss_stress_path=None,
             pick_section_name = pick_text(
                 section_name[find_index(A_section_no, section_no)], '_', -1)
             sectionsize = sectionsize[1:]
+            # テーパー断面グループの梁の配筋ゾーン (RCのテーパー中実角だけ。
+            # ユーザー承認による原典からの変更 2026-12-08: taper_group_rebar_rows)
+            taper_rebar_rows = None
+            if int(element_no) in taper_pos:
+                sectionsize = taper_group_sectionsize(
+                    sectionsize, *taper_pos[int(element_no)])
+                if int(sectionsize[sectionsize.size - 2]) == 12:
+                    taper_rebar_rows = taper_group_rebar_rows(
+                        *taper_pos[int(element_no)])
             section_index = find_index(section_nos, section_no)
 
             # 材料情報取得
@@ -2325,7 +2511,7 @@ def run_steel_check(mgt_path, beam_stress_path, truss_stress_path=None,
                     load_direction, load_no, ij_select, ij_reverse,
                     LOAS_CASE_NAME_rc, w_l, L_43, RCQ, buck_length,
                     pick_section_name, walldesign_index_rc, method_rcw,
-                    wall_r_elem=wall_r_elem)
+                    wall_r_elem=wall_r_elem, imj_rows=taper_rebar_rows)
                 maxratios[load_no][section_index, 1:3] = mr
                 maxratios_text[section_index][load_no] = mtext
             elif ele_material[1] == 10:

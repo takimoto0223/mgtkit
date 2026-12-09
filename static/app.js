@@ -1236,7 +1236,8 @@ async function loadCheckCases() {
 // (先頭の"_"より前, 例: RW20) 単位で種別(壁/梁/柱)と配筋を指定する。
 // MATLAB版 MIDASratioplot_fig.m のlistdlg分類+RCG/RCC/RCW_input相当。
 // 設定は localStorage (mgtkit_rcw_settings / mgtkit_rc_globals) に保存。
-const RC_DI_OPTIONS = [10, 13, 16, 19, 22];                    // 壁 縦・横筋
+const RC_DI_OPTIONS = [10, 13, 16, 19, 22];                    // スラブ (数量集計)
+const RCW_DI_OPTIONS = [10, 13, 16, 19, 22, 25];               // 壁 縦・横筋 (断面検定・数量集計)
 const RCG_MAIN_DI = [13, 16, 19, 22, 25, 29, 32, 35, 38, 41];  // 梁主筋
 const RCG_STRP_DI = [10, 13, 16, 38, 41, 51];                  // 梁あばら筋
 const RCG_STRP_LB = ['D10', 'D13', 'D16',
@@ -1262,6 +1263,7 @@ function diSelectOpts(id, val, opts, labels) {
   return h + '</select>';
 }
 function diSelect(id, val) { return diSelectOpts(id, val, RC_DI_OPTIONS); }
+function diSelectW(id, val) { return diSelectOpts(id, val, RCW_DI_OPTIONS); }
 
 let RC_SECTIONS = null;  // check_cases の rc_sections (norebar/beams/columns)
 let RC_SAVED = {};       // 符号ごとの保存設定 (localStorageと同期)
@@ -1298,23 +1300,31 @@ function rcSavedEntry(pf) {
 function rcKindCellHtml(i, s) {
   if (s.kind === 'wall') {
     const w = s.wall;
-    return '縦筋 ' + diSelect('rcw_vdi' + i, w.v_di || 10) +
-      diSelectOpts('rcw_vdi2' + i, w.v_di2 || 0, [0, 10, 13, 16, 19, 22],
+    return '縦筋 ' + diSelectW('rcw_vdi' + i, w.v_di || 10) +
+      diSelectOpts('rcw_vdi2' + i, w.v_di2 || 0, [0, 10, 13, 16, 19, 22, 25],
                    ['交互なし', '・D10交互', '・D13交互', '・D16交互',
-                    '・D19交互', '・D22交互']) +
+                    '・D19交互', '・D22交互', '・D25交互']) +
       '@<input type="number" id="rcw_vp' + i + '" value="' +
       (w.v_pitch || 200) + '" style="width:60px"> ' +
-      '横筋 ' + diSelect('rcw_hdi' + i, w.h_di || 10) +
-      diSelectOpts('rcw_hdi2' + i, w.h_di2 || 0, [0, 10, 13, 16, 19, 22],
+      '横筋 ' + diSelectW('rcw_hdi' + i, w.h_di || 10) +
+      diSelectOpts('rcw_hdi2' + i, w.h_di2 || 0, [0, 10, 13, 16, 19, 22, 25],
                    ['交互なし', '・D10交互', '・D13交互', '・D16交互',
-                    '・D19交互', '・D22交互']) +
+                    '・D19交互', '・D22交互', '・D25交互']) +
       '@<input type="number" id="rcw_hp' + i + '" value="' +
       (w.h_pitch || 200) + '" style="width:60px"> ' +
       '<select id="rcw_sd' + i + '">' +
       '<option value="2"' + ((w.sd || 2) === 2 ? ' selected' : '') +
       '>ダブル配筋</option>' +
       '<option value="1"' + (w.sd === 1 ? ' selected' : '') +
-      '>シングル配筋</option></select> ' +
+      '>シングル配筋</option>' +
+      '<option value="3"' + (w.sd === 3 ? ' selected' : '') +
+      '>3列配筋</option>' +
+      '<option value="4"' + (w.sd === 4 ? ' selected' : '') +
+      '>4列配筋</option></select> ' +
+      '<span title="4列配筋のとき、内側の列の位置 (壁面から鉄筋中心まで mm)。' +
+      '空欄なら壁厚方向に等間隔">内側列 <input type="number" id="rcw_rp' + i +
+      '" value="' + (w.row_pos || '') + '" placeholder="等間隔" ' +
+      'style="width:64px">mm</span> ' +
       '<select id="rcw_mode' + i + '">' +
       '<option value="1"' + ((w.mode || 1) === 1 ? ' selected' : '') +
       '>端部: 径とピッチから自動</option>' +
@@ -1410,7 +1420,8 @@ function harvestRcRow(tr) {
               v_di2: ($('rcw_vdi2' + i) ? +$('rcw_vdi2' + i).value : 0),
               h_di: +$('rcw_hdi' + i).value, h_pitch: +$('rcw_hp' + i).value,
               h_di2: ($('rcw_hdi2' + i) ? +$('rcw_hdi2' + i).value : 0),
-              num_rebar: +$('rcw_nr' + i).value};
+              num_rebar: +$('rcw_nr' + i).value,
+              row_pos: ($('rcw_rp' + i) ? (+$('rcw_rp' + i).value || 0) : 0)};
   } else if (s.kind === 'beam' && $('rcg_udan' + i)) {
     const rd = (p, k) => +$(p + i + '_' + k).value;
     s.beam = {
@@ -1442,6 +1453,8 @@ function rcKindChange(i) {
   $('rc_cell' + i).innerHTML = rcKindCellHtml(i, s);
   if (s.kind === 'beam') rcgDanChange(i);
   rcColumnWarn();
+  rcCoreHarvest();  // 軸鉄筋の表: 対象の柱が変わるので描き直す
+  rcCoreRender();
 }
 
 // RC柱の注意表示: 角形(UCH物件)・丸形(Tsune物件)とも照合済み(2026-07-11)の
@@ -1449,6 +1462,144 @@ function rcKindChange(i) {
 function rcColumnWarn() {
   const box = $('rc_col_warn');
   if (box) box.innerHTML = '';
+}
+
+// ---- 柱の軸鉄筋 (SS7の芯鉄筋) 2026-12-08 ----
+// 「柱に軸鉄筋を考慮する」にチェックすると、RC柱の断面ごとの入力表を出す。
+// 主筋・帯筋は今までどおり (mgtの *REBAR-COLUMN か、上のRC配筋設定)。
+// 入力値は断面名ごとにブラウザへ保存する (チェックの状態は保存しない:
+// 別のモデルで知らないうちに軸鉄筋が効くのを避けるため、ページを開き直すと外れる)
+const RCCORE_DI = [13, 16, 19, 22, 25, 29, 32, 35, 38, 41];
+const RCCORE_SD = [295, 345, 390, 490];
+let RC_CORE = null;  // {on: bool, rows: {断面名: {nx, ny, di, sd, pos}}}
+
+function rcCoreState() {
+  if (!RC_CORE) {
+    let rows = {};
+    try {
+      rows = (JSON.parse(localStorage.getItem('mgtkit_rc_core')) || {}).rows || {};
+    } catch (e) { rows = {}; }
+    RC_CORE = {on: false, rows: rows};
+  }
+  return RC_CORE;
+}
+
+// 軸鉄筋を入力できる柱の一覧:
+// mgtに柱配筋がある断面 + RC配筋設定で種別を「柱」にしている断面
+function rcCoreColumns() {
+  const out = [];
+  if (!RC_SECTIONS) return out;
+  (RC_SECTIONS.columns || []).forEach(c => out.push(c));
+  document.querySelectorAll('#check_rc_box tr.rcrow').forEach(tr => {
+    const sel = $('rc_kind' + tr.dataset.idx);
+    if (!sel || sel.value !== 'column') return;
+    (RC_SECTIONS.norebar || []).filter(w => w.prefix === tr.dataset.prefix)
+      .forEach(w => out.push(w));
+  });
+  return out;
+}
+
+// 表の入力値を RC_CORE.rows へ取り込む (空欄は '' のまま持つ)
+function rcCoreHarvest() {
+  const st = rcCoreState();
+  document.querySelectorAll('#rc_core_box tr.rccorerow').forEach(tr => {
+    const v = cls => tr.querySelector('.' + cls).value;
+    const num = s => (s === '' ? '' : +s);
+    st.rows[tr.dataset.name] = {
+      nx: num(v('rccore_nx')), ny: num(v('rccore_ny')),
+      di: +v('rccore_di'), sd: +v('rccore_sd'), pos: num(v('rccore_pos'))};
+  });
+}
+
+function rcCoreRender() {
+  const box = $('rc_core_box');
+  if (!box) return;
+  const st = rcCoreState();
+  if (!($('rc_core_on') && $('rc_core_on').checked)) {
+    box.innerHTML = '';
+    return;
+  }
+  const cols = rcCoreColumns();
+  if (!cols.length) {
+    box.innerHTML = '<div class="hint">RC柱の断面がありません (mgtに柱配筋' +
+      '(*REBAR-COLUMN)がある断面と、上の表で種別を「柱」にした断面が対象です)。</div>';
+    return;
+  }
+  const opt = (list, val, pre) => list.map(d => '<option value="' + d + '"' +
+    (d === val ? ' selected' : '') + '>' + pre + d + '</option>').join('');
+  let h = '<table class="res"><thead><tr><th>断面</th><th>寸法 [mm]</th>' +
+    '<th>本数X</th><th>本数Y</th><th>径</th><th>材料</th>' +
+    '<th>位置 [mm]</th></tr></thead><tbody>';
+  cols.forEach(c => {
+    const r = st.rows[c.name] || {};
+    const val = x => (x === undefined || x === '' || x === null ? '' : x);
+    h += '<tr class="rccorerow" data-no="' + c.no + '" data-name="' +
+      esc(c.name) + '" data-t="' + (c.t != null ? c.t : '') + '" data-d="' +
+      (c.D != null ? c.D : '') + '">' +
+      '<td class="name">' + esc(c.name) + ' (' + c.no + ')</td>' +
+      '<td>' + (c.t != null ? c.t + 'x' + c.D : '-') + '</td>' +
+      '<td><input type="number" class="rccore_nx" value="' + val(r.nx) +
+      '" min="2" step="1" style="width:55px">本</td>' +
+      '<td><input type="number" class="rccore_ny" value="' + val(r.ny) +
+      '" min="2" step="1" style="width:55px">本</td>' +
+      '<td><select class="rccore_di">' + opt(RCCORE_DI, r.di || 25, 'D') +
+      '</select></td>' +
+      '<td><select class="rccore_sd">' + opt(RCCORE_SD, r.sd || 345, 'SD') +
+      '</select></td>' +
+      '<td><input type="number" class="rccore_pos" value="' + val(r.pos) +
+      '" min="1" style="width:80px" placeholder="例: 150"></td></tr>';
+  });
+  h += '</tbody></table>' +
+    '<div class="hint">※ 軸鉄筋は主筋の内側にもう一回り入れる鉄筋です ' +
+    '(SS7の芯鉄筋と同じ扱い)。本数X・本数Yは主筋と同じ数え方で、' +
+    '1辺あたりの本数です (隅は共有。X=4・Y=4なら全12本)。' +
+    '本数X＝My (寸法の1つ目＝せい方向の曲げ) で引張縁に並ぶ本数、' +
+    '本数Y＝Mz で引張縁に並ぶ本数です (柱の向き(β角)は見ていません。' +
+    'β角0の柱ならSS7のX方向・Y方向と同じです)。' +
+    '位置は柱面から軸鉄筋の中心までの距離 (X・Y共通)。' +
+    '本数X・本数Yがどちらも空欄の行は軸鉄筋なしです。' +
+    '軸鉄筋は許容曲げ (N-M関係) と軸方向の許容耐力に考慮し、' +
+    'せん断には考慮しません。主筋と許容応力度が違うときは小さい方を使います。' +
+    '丸柱は未対応です。</div>';
+  box.innerHTML = h;
+}
+
+// チェックの切替: 入力中の値を残してから表を出し入れする
+function rcCoreToggle() {
+  rcCoreHarvest();
+  rcCoreState().on = $('rc_core_on').checked;
+  rcCoreRender();
+}
+
+// 検定実行時: チェックがあれば入力を確かめて送信用の行にする
+function rcCoreCollect() {
+  const rccore = [];
+  if (!($('rc_core_on') && $('rc_core_on').checked)) return rccore;
+  rcCoreHarvest();
+  const st = rcCoreState();
+  document.querySelectorAll('#rc_core_box tr.rccorerow').forEach(tr => {
+    const nm = tr.dataset.name;
+    const r = st.rows[nm];
+    if (!r || (r.nx === '' && r.ny === '')) return;  // 未入力の行 = 軸鉄筋なし
+    const lab = nm + ' の軸鉄筋';
+    if (!(Number.isInteger(r.nx) && r.nx >= 2 &&
+          Number.isInteger(r.ny) && r.ny >= 2)) {
+      throw new Error(lab + 'の本数X・本数Yは2以上の整数を入力してください ' +
+        '(軸鉄筋なしにするときは両方とも空欄)');
+    }
+    _reqPos(r.pos, lab + 'の位置');
+    const dims = [+tr.dataset.t, +tr.dataset.d].filter(x => x > 0);
+    if (dims.length && 2 * r.pos >= Math.min.apply(null, dims)) {
+      throw new Error(lab + 'の位置 ' + r.pos + 'mm が断面に納まりません ' +
+        '(柱面から軸鉄筋の中心までの距離を入力してください)');
+    }
+    rccore.push({no: +tr.dataset.no, nx: r.nx, ny: r.ny, di: r.di,
+                 sd: r.sd, pos: r.pos});
+  });
+  try {
+    localStorage.setItem('mgtkit_rc_core', JSON.stringify({rows: st.rows}));
+  } catch (e) { /* localStorage不可でも検定は続行 */ }
+  return rccore;
 }
 
 function renderRcSections(j) {
@@ -1513,6 +1664,9 @@ function renderRcSections(j) {
     'と同じく端部補強筋 (縦筋の一段太径・片側4本相当) を自動配置し、' +
     '縦筋本数を壁長から算定します。「端部補強筋を指定」は端部片側本数と' +
     '縦筋欄の径を端部補強筋として使います。' +
+    '壁の「3列配筋」「4列配筋」は縦筋・横筋とも壁厚方向にその列数だけ入れた' +
+    '配筋で、「内側列」は4列のときの内側の列の位置 (壁面から鉄筋中心まで。' +
+    '空欄なら壁厚方向に等間隔) です。' +
     '梁のi端・中央・j端は同一配筋で、主筋SD値は径から自動' +
     ' (D18以下=SD295 / D19〜D28=SD345 / D29以上=SD390、ウルボン=1275)。' +
     '</div>';
@@ -1599,7 +1753,17 @@ function renderRcSections(j) {
       RC_SECTIONS.columns.map(c => esc(c.name.split('_')[0])).join(', ') +
       ') はmgtの柱配筋 (*REBAR-COLUMN) を使用します。</div>';
   }
+  if (hasCols || hasNR) {
+    // 柱の軸鉄筋 (2026-12-08)。表は rcCoreRender が rc_core_box に描く
+    h += '<div class="row"><label class="inline"><input type="checkbox" ' +
+      'id="rc_core_on"' + (rcCoreState().on ? ' checked' : '') +
+      ' onchange="rcCoreToggle()"> <b>柱に軸鉄筋を考慮する</b></label> ' +
+      '<span class="hint">主筋の内側にもう一回り入れる軸鉄筋 (SS7の芯鉄筋) ' +
+      'を、RC柱の許容曲げと軸方向の許容耐力に考慮します。チェックすると' +
+      '柱ごとの入力表が出ます。</span></div><div id="rc_core_box"></div>';
+  }
   $('check_rc_box').innerHTML = h;
+  rcCoreRender();
   // 描画後の初期状態反映 (段数・下端筋同上の有効/無効、柱注意)
   document.querySelectorAll('#check_rc_box tr.rcrow').forEach(tr => {
     rcgDanChange(+tr.dataset.idx);
@@ -1675,6 +1839,8 @@ function collectRcParams() {
       secs.forEach(sec => rcc.push(Object.assign({no: sec.no}, c)));
     }
   });
+  // 柱の軸鉄筋 (チェックなし・未入力なら空 = 従来と同じ)
+  const rccore = rcCoreCollect();
   // mgt配筋のRC梁の引張鉄筋比割増(4/3)対象
   const l43_mgt = {};
   document.querySelectorAll('#check_rc_box input.l43mgt').forEach(cb => {
@@ -1706,7 +1872,7 @@ function collectRcParams() {
     localStorage.setItem('mgtkit_rcw_settings', JSON.stringify(RC_SAVED));
     localStorage.setItem('mgtkit_rc_globals', JSON.stringify(g));
   } catch (e) { /* localStorage不可でも検定は続行 */ }
-  return {rcw: rcw, rcg: rcg, rcc: rcc, L_43: L_43,
+  return {rcw: rcw, rcg: rcg, rcc: rcc, rccore: rccore, L_43: L_43,
           method_rcw: g.method_rcw, RCQ: g.RCQ,
           wall_cover: g.wall_cover, beam_cover: g.beam_cover,
           column_cover: g.column_cover,
@@ -2179,6 +2345,8 @@ function buildCheckReq() {
     pl_long: +$('c_pl_long').value,
     tr_long: +$('c_tr_long').value,
     pile_cover: +$('c_pile_cover').value,
+    // RC柱・壁の断面算定: チェックありで 2026年12月までの計算 (既定は修正後)
+    rc_column_nm_legacy: $('c_rc_column_nm_legacy').checked,
     src_cover: +$('c_src_cover').value};
   _reqPos(req.src_cover, 'SRCコンクリートかぶり厚');
   _reqPos(req.pile_cover, 'RC杭かぶり厚');
@@ -2382,12 +2550,17 @@ function renderCheck(j) {
     h += '<tr><td><button class="sub" onclick="toggleDetail(' + si +
          ')">展開</button></td><td>' + s.no + '</td><td class="name">' +
          esc(s.name) + '</td>';
-    s.cells.forEach(c => {
+    // 検定比のセルをクリックすると、そのケースの検定詳細文だけを表示する
+    s.cells.forEach((c, ci) => {
       if (!c) { h += '<td class="na">-</td>'; return; }
-      h += '<td class="' + ratioClass(c.ratio) + '">' + fmtRatio(c.ratio) +
+      h += '<td class="rclick ' + ratioClass(c.ratio) + '" title="クリックで' +
+           'このケースの検定詳細を表示" onclick="showCellText(' + si + ',' +
+           ci + ')">' + fmtRatio(c.ratio) +
            '<span class="cell-ele">要素 ' + c.ele + '</span></td>';
     });
-    h += '<td class="' + ratioClass(s.max) + '">' + fmtRatio(s.max) +
+    h += '<td class="rclick ' + ratioClass(s.max) + '" title="クリックで' +
+         '最大のケースの検定詳細を表示" onclick="showCellText(' + si + ',' +
+         maxCellIndex(s.cells) + ')">' + fmtRatio(s.max) +
          '</td><td><button class="sub" onclick="showText(' + si +
          ')">表示</button></td></tr>';
     h += '<tr id="det' + si + '" style="display:none"><td></td>' +
@@ -2419,12 +2592,16 @@ function renderCheck(j) {
     j.thick_table.forEach((s, ti) => {
       h += '<tr><td>' + esc(s.kind) + '</td><td>' + s.no +
            '</td><td class="name">' + esc(s.name) + '</td>';
-      s.cells.forEach(c => {
+      s.cells.forEach((c, ci) => {
         if (!c) { h += '<td class="na">-</td>'; return; }
-        h += '<td class="' + ratioClass(c.ratio) + '">' + fmtRatio(c.ratio) +
+        h += '<td class="rclick ' + ratioClass(c.ratio) + '" title="クリックで' +
+             'このケースの検定詳細を表示" onclick="showCellText(' + ti + ',' +
+             ci + ',true)">' + fmtRatio(c.ratio) +
              '<span class="cell-ele">要素 ' + c.ele + '</span></td>';
       });
-      h += '<td class="' + ratioClass(s.max) + '">' + fmtRatio(s.max) +
+      h += '<td class="rclick ' + ratioClass(s.max) + '" title="クリックで' +
+           '最大のケースの検定詳細を表示" onclick="showCellText(' + ti + ',' +
+           maxCellIndex(s.cells) + ',true)">' + fmtRatio(s.max) +
            '</td><td><button class="sub" onclick="showThickText(' + ti +
            ')">表示</button></td></tr>';
     });
@@ -2447,9 +2624,50 @@ function renderCheck(j) {
   }
   h += '<h3>検定詳細文 (maxratios_text)</h3>' +
        '<div id="check_text"><span class="hint">断面行の「表示」ボタンで' +
-       '検定詳細文を表示します</span></div>';
+       '全ケースの検定詳細文をここに表示します。表の検定比をクリックすると、' +
+       'そのケースの検定詳細文だけを別枠で表示します</span></div>';
   $('check_result').innerHTML = h;
 }
+
+// ---- 検定表の検定比クリック → そのケースの検定詳細文だけを別枠で表示 ----
+// 検定詳細文は断面 (厚さ) ごと・ケースごとに、最大検定比の要素のものが 1 つ
+// ある (maxratios_text)。全ケースを並べる「表示」は長いので、押したセルの
+// ケースだけを画面中央の枠に出す (Esc・枠の外のクリック・閉じるで閉じる)
+function maxCellIndex(cells) {
+  let k = -1;
+  cells.forEach((c, i) => {
+    if (c && (k < 0 || c.ratio > cells[k].ratio)) k = i;
+  });
+  return k;
+}
+function showCellText(idx, ci, thick) {
+  if (!CHECK || ci < 0) return;
+  const s = (thick ? CHECK.thick_table : CHECK.sections)[idx];
+  if (!s) return;
+  const c = s.cells[ci];
+  const lines = (s.texts && s.texts[ci]) || [];
+  const head = (thick ? s.kind + '要素 厚さ番号' + s.no + ' ' : '') + s.name +
+    ' [' + CHECK.case_names[ci] + ']' +
+    (c ? '　要素 ' + c.ele + '　検定比 ' + fmtRatio(c.ratio) : '');
+  $('cdet_title').textContent = head;
+  $('cdet_title').className = c ? ratioClass(c.ratio) : '';
+  $('cdet_body').textContent = lines.length ? lines.join('\n')
+    : '(このケースの検定詳細文はありません)';
+  $('cdet_dlg').classList.add('show');
+  $('cdet_body').scrollTop = 0;
+}
+function cellTextClose() { $('cdet_dlg').classList.remove('show'); }
+function cellTextCopy(btn) {
+  const t = $('cdet_title').textContent + '\n' + $('cdet_body').textContent;
+  navigator.clipboard.writeText(t).then(() => {
+    const o = btn.textContent; btn.textContent = 'コピーしました';
+    setTimeout(() => { btn.textContent = o; }, 1200);
+  });
+}
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && $('cdet_dlg') &&
+      $('cdet_dlg').classList.contains('show')) cellTextClose();
+});
 
 function toggleDetail(si) {
   const tr = $('det' + si);
@@ -2586,17 +2804,21 @@ function harvestQtyWallThicknesses() {
 let QTY_WALL_SECTIONS = null;
 
 function qtyWallCellHtml(i, w) {
-  return '縦筋 ' + diSelect('qtyw_vdi' + i, w.v_di || 10) +
+  return '縦筋 ' + diSelectW('qtyw_vdi' + i, w.v_di || 10) +
     '@<input type="number" id="qtyw_vp' + i + '" value="' +
     (w.v_pitch || 200) + '" style="width:60px"> ' +
-    '横筋 ' + diSelect('qtyw_hdi' + i, w.h_di || 10) +
+    '横筋 ' + diSelectW('qtyw_hdi' + i, w.h_di || 10) +
     '@<input type="number" id="qtyw_hp' + i + '" value="' +
     (w.h_pitch || 200) + '" style="width:60px"> ' +
     '<select id="qtyw_sd' + i + '">' +
     '<option value="2"' + ((w.sd || 2) === 2 ? ' selected' : '') +
     '>ダブル配筋</option>' +
     '<option value="1"' + (w.sd === 1 ? ' selected' : '') +
-    '>シングル配筋</option></select> ' +
+    '>シングル配筋</option>' +
+    '<option value="3"' + (w.sd === 3 ? ' selected' : '') +
+    '>3列配筋</option>' +
+    '<option value="4"' + (w.sd === 4 ? ' selected' : '') +
+    '>4列配筋</option></select> ' +
     '端部片側 <input type="number" id="qtyw_nr' + i + '" value="' +
     (w.num_rebar || 0) + '" style="width:50px">本';
 }
@@ -2644,7 +2866,7 @@ function harvestQtyWallSections() {
     const sd = +$('qtyw_sd' + i).value;
     const w = {v_dia: +$('qtyw_vdi' + i).value, v_pitch: +$('qtyw_vp' + i).value,
               h_dia: +$('qtyw_hdi' + i).value, h_pitch: +$('qtyw_hp' + i).value,
-              layer: (sd === 1 ? 'single' : 'double'),
+              layer: (sd === 1 ? 'single' : 'double'), layers: sd,
               edge_num: +$('qtyw_nr' + i).value};
     const s = rcSavedEntry(pf);
     s.kind = 'wall';

@@ -63,6 +63,8 @@ from .alst import ALST_S, sfc
 from .secprops import steelForm
 from .rc_check import (_bar_table, Area_steelbar, outf_steelbar_JIS,
                        ALST_RC_AIJ, ALST_steelbar_KJ, E_RC_AIJ)
+# 原典バグ修正 2026-12-08 (rc_check.RC4_NM_FIX): SRC柱のRC部分の許容曲げも平面保持に
+from .rc_check import _nm_legacy, _nm_plane_NM
 
 
 # ===========================================================================
@@ -429,43 +431,49 @@ def SA_RC4_SRC_HMD(Nd, Form, steelbar, HOOP, Fc, timecase, f_c):
                   ((Form[0] * Form[1] - num * a) / n + num * a) * (rfc[timecase2 - 1, 0]))
     maxN[1] = num * a * rfc[timecase2 - 1, 0]
 
+    _legacy = _nm_legacy()
     while True:
-        bf = by - xn
-        bfmax = np.max(np.abs(bf))
-        if np.all(bf == 0):  # MATLAB: if bf==0 (全要素0のとき真)
-            bf = np.inf  # MATLAB: bf=inf (スカラ代入)
+        if not _legacy:
+            # 原典バグ修正 2026-12-08 (rc_check.RC4_NM_FIX): 平面保持
+            Ny, M_AL = _nm_plane_NM(by, ai, xn, b, D, n, fc, ft)
         else:
-            bf = bf / bfmax
-        cf = np.minimum(cy - xn, 0)
-        cfmax = np.max(np.abs(cf))
+            # 2026年12月までの計算 (原典どおり)
+            bf = by - xn
+            bfmax = np.max(np.abs(bf))
+            if np.all(bf == 0):  # MATLAB: if bf==0 (全要素0のとき真)
+                bf = np.inf  # MATLAB: bf=inf (スカラ代入)
+            else:
+                bf = bf / bfmax
+            cf = np.minimum(cy - xn, 0)
+            cfmax = np.max(np.abs(cf))
 
-        if cfmax == 0:
-            cf = 0.0
-        else:
-            cf = cf / cfmax
+            if cfmax == 0:
+                cf = 0.0
+            else:
+                cf = cf / cfmax
 
-        if (cfmax * ft / n) > bfmax * fc:
-            bf = bf * fc * n
-            cf = cf * fc
-        else:
-            bf = bf * ft
-            cf = cf * ft / n
+            if (cfmax * ft / n) > bfmax * fc:
+                bf = bf * fc * n
+                cf = cf * fc
+            else:
+                bf = bf * ft
+                cf = cf * ft / n
 
-        Ny = np.sum(bf * ai)
-        M_AL = np.sum(bf * ai * (by - D / 2))
+            Ny = np.sum(bf * ai)
+            M_AL = np.sum(bf * ai * (by - D / 2))
 
-        Ny = Ny + np.sum(cf * dy * b)
-        M_AL = M_AL + np.sum(cf * dy * b * (cy - D / 2))
+            Ny = Ny + np.sum(cf * dy * b)
+            M_AL = M_AL + np.sum(cf * dy * b * (cy - D / 2))
 
-        Ny = Ny * -1
+            Ny = Ny * -1
 
         s = abs(Ny - Nd) / b / D
-        if s < tol:
+        if s < (tol if _legacy else tol * 1e-6):
             break
 
         if Ny > Nd:
             xndiv = 0.5 * xndiv
-            if xndiv < 2 * D / ndiv:
+            if xndiv < (2 * D / ndiv if _legacy else D * 1e-12):
                 break
             xn = xn0 + xndiv
         else:
