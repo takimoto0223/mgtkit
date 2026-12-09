@@ -79,6 +79,8 @@ RCSR_NMZ_FIX = {'hit': False}
 # PC_ratio_analysis.m 45行・217行で常に1行目)。
 # 入力が行ごとに違う断面を検定したときは _rcbeam_strp が注記を出す
 # ('hit' は検知の記録だけで、実行ごとのリセットは呼び出し側に未配線)。
+# 「RC柱・壁の断面算定の修正」の一部。2026年12月までの計算の指定
+# (_nm_legacy() が True) のときは、原典どおり常に1行目(i端)の値を使う。
 RCBEAM_STRP_IMJ = {'hit': False}
 
 
@@ -875,6 +877,12 @@ def _rcbeam_strp(rcb2, ij_select, ij_reverse, SD, beam_cover, col=14,
     中央・j端の行にあばら筋の入力が無い (ピッチまたは本数が0) ときは、
     従来どおり i端の値で検定し、注記を出す。
     """
+    if _nm_legacy():
+        # 2026年12月までの計算 (原典どおり): 3点とも1行目 (i端) のピッチ・
+        # 本数で検定する。中央・j端の入力は見ず、注記も出さない
+        return np.tile(np.array([rcb2[0, col], rcb2[0, col + 1],
+                                 rcb2[0, col + 2], SD, beam_cover],
+                                dtype=float), (3, 1))
     strp = np.array(rcb2[:, col + 1:col + 3], dtype=float, copy=True)
     for r, nm in ((1, '中央'), (2, 'j端')):
         if not (strp[r, 0] > 0 and strp[r, 1] > 0):
@@ -1528,7 +1536,8 @@ def _nm_legacy():
     本数の数え方 (RCW_COUNT: rcw_input_row)、壁の面内曲げの縦筋位置
     (RCW_ENDPOS: _rcw_end_hoop)、コンクリートの許容せん断応力度
     (RC_FS049: ALST_RC_AIJ)、ウルボンのあばら筋・帯筋の断面積と呼び名
-    (ULBON_AREA: Area_support / _support_name)
+    (ULBON_AREA: Area_support / _support_name)、RC梁・RM梁・PC梁のあばら筋の
+    i端・中央・j端 の切替 (RCBEAM_STRP_IMJ: _rcbeam_strp)
     """
     legacy = RC4_NM_FIX['legacy']
     if legacy and not RC4_NM_FIX['noted']:
@@ -1545,7 +1554,9 @@ def _nm_legacy():
               'コンクリートの許容せん断応力度は min(Fc/30, 0.5+Fc/100) '
               '(RC規準は 0.49+Fc/100。Fc が 21 を超えると約 1% 大きい)。'
               'ウルボンのあばら筋・帯筋の断面積は、U10.7 を D10 の 71.3mm2、'
-              'U12.6 を D13 の 127mm2 とする (公称断面積は 90・125mm2)')
+              'U12.6 を D13 の 127mm2 とする (公称断面積は 90・125mm2)。'
+              'RC梁・RM梁・PC梁のあばら筋 (ピッチ・本数) は、常に i端 の'
+              '入力値で3点とも検定する (中央・j端 の入力は使わない)')
     return legacy
 
 
