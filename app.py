@@ -51,6 +51,7 @@ from mgtkit.ratio_pipeline import (run_steel_check,
                                    export_full_ratio_xlsx,
                                    default_case_types)
 from mgtkit.w_check import w_al_match, w_al_names
+from mgtkit.rc_check import ALST_steelbar_KJ as _ALST_steelbar_KJ  # 柱の軸鉄筋の入力確認
 from mgtkit.export_tex import export_model_tex, export_ratio_detail_tex
 from mgtkit.export_dxf import export_dxf
 from mgtkit import tabreg as _tabreg
@@ -88,7 +89,7 @@ def _check_cache_key(p):
             'qup_mode', 'qup_beam', 'qup_wall', 'qup_src', 'rc',
             'src_cover', 'select_unit',
             'pile_cover', 'pc', 'wall_stress_path', 'plate_stress_path',
-            'plate_up', 'pl_long', 'tr_long']
+            'plate_up', 'pl_long', 'tr_long', 'rc_column_nm_legacy']
     d = {k: p.get(k) for k in keys}
     for f in ('mgt_path', 'beam_stress_path', 'truss_stress_path',
               'wall_stress_path', 'plate_stress_path'):
@@ -1232,7 +1233,9 @@ def _rc_sections_info(mgt_path, limit_sec_no=9000):
                (MATLAB版はlistdlgで分類し RCG/RCC/RCW_input で入力)。
                {'no','name','prefix','t','D'} (t/Dは中実角SBのときmm、他はNone)
       beams:   *REBAR-BEAM に配筋がある断面 {'no','name'}
-      columns: *REBAR-COLUMN に配筋がある断面 {'no','name'}
+      columns: *REBAR-COLUMN に配筋がある断面 {'no','name','t','D'}
+               (t/D は中実角SBのときの断面寸法mm、他はNone。
+                柱の軸鉄筋の表に寸法を出すために付ける 2026-12-08)
     """
     element = mgtopen_element(mgt_path)
     material = mgtopen_material(mgt_path, w_select=w_al_match)
@@ -1276,14 +1279,14 @@ def _rc_sections_info(mgt_path, limit_sec_no=9000):
         if s_no in rebar_secs:
             beams.append({'no': s_no, 'name': name})
             continue
-        if s_no in col_secs:
-            columns.append({'no': s_no, 'name': name})
-            continue
         t = D = None
         sbi = find_index(sb_table[:, 0], s_no) if sb_table.size else -1
         if sbi != -1:
             t = round(float(sb_table[sbi, 1]) * 1000, 3)  # D1=厚
             D = round(float(sb_table[sbi, 2]) * 1000, 3)  # D2=壁長
+        if s_no in col_secs:
+            columns.append({'no': s_no, 'name': name, 't': t, 'D': D})
+            continue
         norebar.append({'no': s_no, 'name': name,
                         'prefix': pick_text(name, '_', -1), 't': t, 'D': D})
     return {'norebar': norebar, 'beams': beams, 'columns': columns,
@@ -1524,7 +1527,9 @@ def api_steel_check():
                     'h_di': float(row.get('h_di', 10)),
                     'h_di2': float(row.get('h_di2', 0) or 0),
                     'h_pitch': float(row.get('h_pitch', 200)),
-                    'num_rebar': float(row.get('num_rebar', 2))}
+                    'num_rebar': float(row.get('num_rebar', 2)),
+                    # 4列配筋の内側の列の位置 (壁面から mm、0=等間隔)
+                    'row_pos': float(row.get('row_pos', 0) or 0)}
             # 梁として配筋指定した断面 (RCG_input.m の引数化):
             # 17列行 [上端段数,本数x3,径x3, 下端段数,本数x3,径x3,
             #         STRP径,ピッチ,本数] を組み立てる (段数超の段は0)
@@ -1565,6 +1570,39 @@ def api_steel_check():
                     'h_di': float(row.get('h_di', 10)),
                     'h_pitch': float(row.get('h_pitch', 200)),
                     'h_num': float(row.get('h_num', 2))}
+            # 柱の軸鉄筋 (SS7の芯鉄筋。「柱に軸鉄筋を考慮する」にチェックした
+            # ときだけ送られてくる。ユーザー承認による原典(MATLAB)からの変更
+            # 2026-12-08: rc_check.RC_COLUMN_CORE)。
+            # 本数X・Yは1辺あたり (隅は共有)、pos は柱面から鉄筋中心までmm
+            rccore = {}
+            for row in (rc.get('rccore') or []):
+                try:
+                    c = {'nx': float(row.get('nx')), 'ny': float(row.get('ny')),
+                         'di': float(row.get('di')), 'sd': float(row.get('sd')),
+                         'pos': float(row.get('pos'))}
+                except (TypeError, ValueError):
+                    return jsonify({'error':
+                        'RC柱(断面%s)の軸鉄筋は、本数X・本数Y・径・材料・位置を'
+                        'すべて数値で入力してください' % row.get('no')}), 400
+                if (c['nx'] < 2 or c['ny'] < 2 or c['nx'] != int(c['nx'])
+                        or c['ny'] != int(c['ny'])):
+                    return jsonify({'error':
+                        'RC柱(断面%s)の軸鉄筋の本数X・本数Yは2以上の整数を'
+                        '入力してください (1辺あたりの本数。入力値: X=%s, Y=%s)'
+                        % (row.get('no'), row.get('nx'), row.get('ny'))}), 400
+                if not (c['pos'] > 0):
+                    return jsonify({'error':
+                        'RC柱(断面%s)の軸鉄筋の位置 (柱面から鉄筋中心までの'
+                        '距離) は正の数値を入力してください (入力値: %s)'
+                        % (row.get('no'), row.get('pos'))}), 400
+                try:
+                    _ALST_steelbar_KJ([c['di'], c['sd']])
+                except ValueError:
+                    return jsonify({'error':
+                        'RC柱(断面%s)の軸鉄筋の径と材料の組合せが使えません '
+                        '(D%g・SD%g)。SD295はD16以下、SD490はD29以上です'
+                        % (row.get('no'), c['di'], c['sd'])}), 400
+                rccore[float(row['no'])] = c
             # 耐震壁のせん断耐力低減。w_r.txt (「断面番号 低減率」の
             # 2列、タブ/空白区切り) と手入力 (「断面番号:低減率」の
             # カンマ区切り) の併用可。重複時は手入力を優先
@@ -1606,7 +1644,7 @@ def api_steel_check():
                         'なってしまいます。' % (sec_no, r_val)}), 400
                 wall_r.append([sec_no, r_val])
             rc_params = {
-                'rcw': rcw, 'rcg': rcg, 'rcc': rcc,
+                'rcw': rcw, 'rcg': rcg, 'rcc': rcc, 'rccore': rccore,
                 'wall_r': (wall_r or None),
                 'wall_cover': float(rc.get('wall_cover', 40)),
                 'beam_cover': float(rc.get('beam_cover', 40)),
@@ -1725,6 +1763,8 @@ def api_steel_check():
                 src_cover=src_cover,
                 select_unit=select_unit,
                 pile_cover=pile_cover,
+                # RC柱・壁の断面算定: True=2026年12月までの計算 (既定は修正後)
+                rc_column_nm_legacy=bool(p.get('rc_column_nm_legacy', False)),
                 pc_params=pc_params,
                 wall_stress_path=wall_path,
                 plate_stress_path=plate_path,
