@@ -66,6 +66,7 @@ from .w_check import (
 from .rc_check import (RC_ratio_analysis, rcw_input_row, RC4_YOSE_FIX,
                        RCSR_NMZ_FIX)
 from .src_check import SRC_ratio_analysis, SRCcolumn_ALNM, SRCbeam_ALM
+from .rc_check import set_rc_column_nm_legacy  # RC柱の許容曲げの修正 (2026-12-08)
 # 未検証エンジン(杭/PC/RM/CFT/板/壁)の使用検知 → 実行時注記
 UNVERIFIED_NOTE = {'hit': set()}
 
@@ -1652,8 +1653,15 @@ def run_steel_check(mgt_path, beam_stress_path, truss_stress_path=None,
                     w_panel_co=None, rc_params=None, src_cover=40.0,
                     pile_cover=100.0, pc_params=None,
                     wall_stress_path=None, plate_stress_path=None,
-                    plate_up=1.0, pl_long=None, w_size_adjust=True):
+                    plate_up=1.0, pl_long=None, w_size_adjust=True,
+                    rc_column_nm_legacy=False):
     """MIDAS mgt + 応力txt から鉄骨・木造の断面検定を実行する.
+
+    rc_column_nm_legacy: True なら RC柱・壁の断面算定を 2026年12月までの計算
+      (原典どおり) で行う。既定 False = 直したあとの計算。対象は
+      RC柱 (矩形)・RC壁柱・RM柱・SRC柱のRC部分の許容曲げ (平面保持に修正。
+      原典バグ修正 2026-12-08: rc_check.RC4_NM_FIX) と、シングル配筋の壁の
+      せん断・面外曲げ (鉄筋を 2 倍に数えていたのを修正。rc_check.RCW_SINGLE)。
 
     (関数名は従来のまま run_steel_check だが、対象は鉄骨に加えて
      木造 material 2列目=10 の梁要素 (W_ratio_analysis: 中実角/中実丸) と
@@ -1816,6 +1824,9 @@ def run_steel_check(mgt_path, beam_stress_path, truss_stress_path=None,
                                                      dtype=float)])
         else:
             RCcolumns = np.asarray(_rcc_rows, dtype=float)
+    # RC柱・壁の断面算定の切替 (原典バグ修正 2026-12-08: rc_check の RC4_NM_FIX・RCW_SINGLE)。
+    # 実行ごとに入れ直す (前の実行の設定を残さない)
+    set_rc_column_nm_legacy(rc_column_nm_legacy)
     rcw_settings = rc_params.get('rcw') or {}
     RCWcolumns = []
     _sb_table = sections[2] if (len(sections) > 2 and sections[2] is not None
