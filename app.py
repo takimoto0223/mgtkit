@@ -88,7 +88,7 @@ def _check_cache_key(p):
             'qup_mode', 'qup_beam', 'qup_wall', 'qup_src', 'rc',
             'src_cover', 'select_unit',
             'pile_cover', 'pc', 'wall_stress_path', 'plate_stress_path',
-            'plate_up', 'pl_long', 'tr_long']
+            'plate_up', 'pl_long', 'tr_long', 'rc_column_nm_legacy']
     d = {k: p.get(k) for k in keys}
     for f in ('mgt_path', 'beam_stress_path', 'truss_stress_path',
               'wall_stress_path', 'plate_stress_path'):
@@ -1725,6 +1725,8 @@ def api_steel_check():
                 src_cover=src_cover,
                 select_unit=select_unit,
                 pile_cover=pile_cover,
+                # RC柱・壁の断面算定: True=2026年12月までの計算 (既定は修正後)
+                rc_column_nm_legacy=bool(p.get('rc_column_nm_legacy', False)),
                 pc_params=pc_params,
                 wall_stress_path=wall_path,
                 plate_stress_path=plate_path,

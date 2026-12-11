@@ -63,6 +63,37 @@ RC4_YOSE_FIX = {'hit': False}
 RCSR_NMZ_FIX = {'hit': False}
 
 
+# ユーザー承認による原典(MATLAB)からの変更 2026-12-08:
+# RC梁のあばら筋(ピッチ・本数)を、検定点(i端・中央・j端)ごとに配筋データの
+# i端・中央・j端の行から選ぶ。原典は RC_ratio_analysis.m 70行・236行の
+#   HOOP = [RCbeams{beam_judge,2}(1,15:17) SD beam_cover]
+# で常に1行目(i端)の値だけを使っており、中央・j端の入力が検定に効かなかった。
+# 行の選び方は主筋 (steelbar_u / steelbar_d) と同じ ij_select / ij_reverse の
+# 規則。切替要素 (ij_select = 1.5 / 2.5) の中央の検定点も主筋と同じ考え方で、
+# 主筋が「本数の多い方」の行を使うのに合わせ、あばら筋比 (本数÷ピッチ。
+# 径は全行共通) の大きい方の行を使う (同じ値のときは主筋の >= と同じく
+# 端の行)。径と鋼種は従来どおり1行目から決める (mgt のあばら筋径は断面ごと
+# に1つ)。i端・中央・j端が同じ配筋なら結果は変わらない。
+# RM梁 (rm_check.RM_ratio_analysis)・PC梁 (pc_check.PC_ratio_analysis) も
+# 同じ規則 (_rcbeam_strp を共用。原典は RM_ratio_analysis.m 52行・
+# PC_ratio_analysis.m 45行・217行で常に1行目)。
+# 入力が行ごとに違う断面を検定したときは _rcbeam_strp が注記を出す
+# ('hit' は検知の記録だけで、実行ごとのリセットは呼び出し側に未配線)。
+# 「RC柱・壁の断面算定の修正」の一部。2026年12月までの計算の指定
+# (_nm_legacy() が True) のときは、原典どおり常に1行目(i端)の値を使う。
+RCBEAM_STRP_IMJ = {'hit': False}
+
+# ユーザー承認による原典(MATLAB)からの変更 2026-12-08:
+# テーパー断面グループ (MIDAS *TS-GROUP) に入っている RC梁 (テーパー中実角) は、
+# 配筋の i端・中央・j端 を「グループ全長 L の 0〜L/4・L/4〜3L/4・3L/4〜L」の
+# ゾーンで検定点ごとに選ぶ (主筋・あばら筋とも。境界ちょうどは端部の配筋)。
+# 「部材長の扱い」の設定 (ij_select / ij_reverse) によらない。行の決め方は
+# ratio_pipeline.taper_group_rebar_rows。グループに入っていない梁は従来どおり。
+# 配筋が行ごとに違う断面をこの規則で検定したときは注記を出す
+# ('hit' は検証用の目印)。
+RCBEAM_TAPER_ZONE = {'hit': False}
+
+
 def _warn(msg):
     """規定チェック等の注記print (対象断面の符号・番号を付記)."""
     if _WARN_CTX['label']:
@@ -125,6 +156,47 @@ def Area_steelbar(diameter, number):
     return Ast
 
 
+# ユーザー承認による原典(MATLAB)からの変更 2026-12-08:
+# ウルボン (SBPD1275/1420。あばら筋・帯筋の径を D38 / D41 / D51 と入力すると
+# U9.0 / U10.7 / U12.6 と読み替える) の断面積を、カタログ「ウルボン1275」の
+# 公称断面積にする。原典は読み替え後の径 9 / 10 / 13 を異形鉄筋の表
+# (bar_table) で引くため、U10.7 が D10 の 71.3mm2、U12.6 が D13 の 127mm2 に
+# なっていた (U9.0 は表に 64mm2 があり元から公称値)。
+# 「RC柱・壁の断面算定の修正」の一部 (ULBON_AREA)。2026年12月までの計算の指定
+# (_nm_legacy() が True) のときは、断面積も検定詳細の呼び名も原典どおりに戻る。
+# キー = 読み替え後の径、値 = 1本の公称断面積 [mm2]
+ULBON_AREA = {9.0: 64.0, 10.0: 90.0, 13.0: 125.0}
+
+
+def Area_support(di_support, number, SD_support):
+    """せん断補強筋 (あばら筋・帯筋) number 本分の断面積 [mm2].
+
+    SD_support が 1275 (ウルボン) なら公称断面積 (ULBON_AREA) × 本数、
+    それ以外は原典どおり Area_steelbar。旧計算の指定 (_nm_legacy) のときは
+    ウルボンも原典どおり Area_steelbar (U10.7 → D10、U12.6 → D13 の断面積)。
+    """
+    if (float(SD_support) == 1275 and float(di_support) in ULBON_AREA
+            and not _nm_legacy()):
+        return ULBON_AREA[float(di_support)] * float(number)
+    return Area_steelbar(di_support, number)
+
+
+def _support_name(di_support, SD_support):
+    """あばら筋・帯筋の呼び名 (検定詳細・注記用).
+
+    ウルボン (SD_support=1275) は読み替え後の径 9 / 10 / 13 を U9.0 / U10.7 /
+    U12.6 と書く。それ以外は D径 (原典どおり)。原典は配筋情報の行だけウルボンの
+    名前で、径・間隔の規定とせん断補強筋比の規定は D10・D13 と書いていた
+    (ユーザー承認による原典からの変更 2026-12-08)。旧計算の指定 (_nm_legacy)
+    のときは原典どおり D径 で書く
+    """
+    if float(SD_support) == 1275 and not _nm_legacy():
+        nm = {9: 'U9.0', 10: 'U10.7', 13: 'U12.6'}.get(int(round(float(di_support))))
+        if nm:
+            return nm
+    return 'D' + _num2str(di_support)
+
+
 def outf_steelbar_JIS(diameter):
     """outf_steelbar_JIS.m の逐語移植 (異形鉄筋の最外径)."""
     diameter = np.atleast_2d(np.asarray(diameter, dtype=float))
@@ -145,6 +217,13 @@ def outf_steelbar_JIS(diameter):
                 out_d[i, j] = d + 5
             elif (d - 41) * (d - 51) == 0:
                 out_d[i, j] = d + 6
+            elif d == 9:
+                # ウルボン U9.0 (あばら筋・帯筋の径 D38 入力の読み替え先)。
+                # カタログに鋼棒の最外径の記載が無いため、U10.7・U12.6 を
+                # D10・D13 の最外径 (公称径+1) で扱っているのに合わせて 10 mm
+                # とする (ユーザー承認による原典からの変更 2026-12-08。原典は
+                # D9 が表に無くエラーで止まる)
+                out_d[i, j] = 10.0
             else:
                 raise ValueError('鉄筋情報エラー (outf_steelbar_JIS): D%g' % d)
     if out_d.size == 1:
@@ -161,6 +240,8 @@ def ALST_RC_AIJ(Fc):
 
     Fc=[Fc値, 種別(0普通/1軽量1種/2軽量2種)] またはスカラ。
     返り値 2x5: [圧縮 引張 せん断 付着(上端) 付着(その他)] 1行目長期/2行目短期
+    せん断は RC規準どおり min(Fc/30, 0.49+Fc/100) (RC_FS049。原典は 0.5+Fc/100、
+    旧計算の指定 _nm_legacy で原典どおり)
     """
     Fc = np.asarray(Fc, dtype=float).ravel()
     if Fc.size == 1:
@@ -179,8 +260,12 @@ def ALST_RC_AIJ(Fc):
     ALstressRC[0, 0] = Fc[0] / 3
     ALstressRC[1, 0] = Fc[0] * 2 / 3
     # 引張（引っ張りは0と定義する．）
-    # せん断
-    ALstressRC[0, 2] = min(Fc[0] / 30, 0.5 + Fc[0] / 100) * co_shear
+    # せん断。RC規準 表6.1 は 長期 min(Fc/30, 0.49+Fc/100)。原典は 0.5+Fc/100
+    # で、Fc が 21 を超えると 0.01 N/mm2 (約 1%) 大きい (危険側) 値だった
+    # (ユーザー指示による原典からの変更 2026-12-08: RC_FS049)。
+    # 2026年12月までの計算 (_nm_legacy) では原典どおり 0.5
+    _fs0 = 0.5 if _nm_legacy() else 0.49
+    ALstressRC[0, 2] = min(Fc[0] / 30, _fs0 + Fc[0] / 100) * co_shear
     ALstressRC[1, 2] = ALstressRC[0, 2] * 1.5
     # 付着
     ALstressRC[0, 3] = min(Fc[0] / 15, 0.9 + 2 * Fc[0] / 75)
@@ -268,10 +353,98 @@ def E_RC_AIJ(Fc):
 # 壁柱の断面解析 (SA_RW4_HMD.m / SA_RW4Qratio.m)
 # ===========================================================================
 
+# ---------------------------------------------------------------------------
+# RC壁 (配筋の無いRC断面) のシングル配筋の修正
+# (ユーザー承認による原典バグ修正 2026-12-08: RCW_SINGLE)
+# ---------------------------------------------------------------------------
+# 原典はシングル配筋 (1列) の壁を
+#   せん断   : 横筋を列数によらず 2 本で数える (SA_RW4Qratio)
+#   面外曲げ : 縦筋を壁の両面 (縁) に 1 列ずつあるものとして数える
+#              (SA_RW4_HMD の nv==1 の枝: 位置 [0, 壁厚]、断面積は各面に全量)
+# としていて、どちらも鉄筋を 2 倍に数えていた (危険側)。修正後は
+#   せん断   : 横筋 1 本
+#   面外曲げ : 縦筋 1 列を壁厚の中心に置く
+# とする。面内曲げと軸方向の許容耐力は原典でも 1 列ぶんなので変えていない。
+# RC柱の許容曲げの修正 (RC4_NM_FIX) と同じ切り替えで、2026年12月までの計算
+# (_nm_legacy() が True) のときは原典どおりに戻る。
+def _rcw_single_fix(sd):
+    """シングル配筋 (1列) を修正後の計算にするかどうか (RCW_SINGLE)."""
+    return int(round(float(sd))) == 1 and not _nm_legacy()
+
+
+def _rcw_rows_by(sd, t):
+    """面外曲げで使う、壁厚方向の縦筋の列の位置 (圧縮縁から。mm).
+
+    None なら原典どおり (ダブル、および 2026年12月までの計算のシングル)。
+    シングル (1列): 壁厚の中心 (RCW_SINGLE)
+    """
+    if _rcw_single_fix(sd):
+        return np.array([float(t) / 2.0])
+    return None
+
+
+def _bend_inner_radius(di, SD):
+    """鉄筋の折曲げ内法半径 [mm] (折曲げ内法直径の 1/2).
+
+    折曲げ内法直径は JASS 5・公共建築工事標準仕様書の値:
+    SD295・SD345 は D16 以下 3d、D19〜D41 4d。SD390 は 5d
+    """
+    d = float(di)
+    if float(SD) >= 390:
+        k = 5.0
+    elif d <= 16:
+        k = 3.0
+    else:
+        k = 4.0
+    return k * d / 2.0
+
+
+def _rcw_end_pos(HOOP, di_corner):
+    """壁端の面から 1 本目の縦筋 (角に入る鉄筋) の中心までの距離 (RCW_ENDPOS).
+
+    横筋は壁端で折り曲げて閉じるので、縦筋は横筋の直線部が始まる位置
+    (かぶり + 横筋の最外径 + 横筋の折曲げ内法半径) より壁端側には入らない。
+    縦筋の半径が折曲げ内法半径より大きいときは かぶり + 横筋の最外径 + 縦筋の半径。
+    HOOP: [横筋径, ピッチ, , , 横筋の材料, かぶり]、di_corner: 角に入る鉄筋の径
+    戻り値: (距離, 折曲げ内法半径, 角の鉄筋の半径)
+    """
+    HOOP = np.asarray(HOOP, dtype=float).ravel()
+    r_bend = _bend_inner_radius(HOOP[0], HOOP[4])
+    r_bar = outf_steelbar_JIS(di_corner) * 0.5
+    return (HOOP[5] + outf_steelbar_JIS(HOOP[0]) + max(r_bend, r_bar),
+            r_bend, r_bar)
+
+
+def _rcw_end_hoop(HOOP, t, di_main, di_sp=None):
+    """面内曲げの SA_RW4_HMD に渡す HOOP (6 番目が壁端の縦筋位置を決める値).
+
+    原典は 6 番目を 壁厚/2 としていて、縦筋を壁の両端から 壁厚/2 より内側に
+    並べていた (非壁式は 壁厚/2 + 横筋最外径 + 縦筋最外径/2、壁式は 壁厚/2
+    ちょうどが 1 本目)。壁端の 1 本目を _rcw_end_pos の位置にする
+    (ユーザー指示による原典からの変更 2026-12-08: RCW_ENDPOS)。
+    2026年12月までの計算 (_nm_legacy) では原典どおり 壁厚/2。
+    di_sp: 壁式の端部補強筋の径 (None なら非壁式)
+    """
+    HOOP = np.asarray(HOOP, dtype=float).ravel()
+    if _nm_legacy():
+        v = t / 2
+    elif di_sp is None:
+        # 非壁式: SA_RW4_HMD が 横筋最外径 + 縦筋最外径/2 を足して 1 本目にする
+        v = (_rcw_end_pos(HOOP, di_main)[0] - outf_steelbar_JIS(HOOP[0])
+             - outf_steelbar_JIS(di_main) * 0.5)
+    else:
+        # 壁式: そのまま 1 本目 (端部補強筋) の位置になる
+        v = _rcw_end_pos(HOOP, di_sp)[0]
+    return np.concatenate([HOOP[:5], [v]])
+
+
 def SA_RW4_HMD(Nd, Form, steelbar, HOOP, Fc, timecase,
-               v_di_alt=0.0):
+               v_di_alt=0.0, by_rows=None):
     """msrc/structural_function/RC/RC_section_analysis/wall/SA_RW4_HMD.m の逐語移植.
 
+    by_rows: 鉄筋の位置 (圧縮縁から) を直接指定する (面外曲げ用。シングル配筋の
+             修正 RCW_SINGLE)。None なら原典どおり本数から決める。
+             端部補強筋なし (steelbar[0]==1) のときだけ使う
     戻り値: (M_AL, maxN)  maxNは長さ2のndarray (MATLABの maxN(1),maxN(2))
     """
     Form = np.asarray(Form, dtype=float).ravel()
@@ -343,6 +516,9 @@ def SA_RW4_HMD(Nd, Form, steelbar, HOOP, Fc, timecase,
             by = np.array([0.0, D])
             # display('壁長さ短すぎ要チェック')
             # stop
+        if by_rows is not None:
+            # 列の位置を直接指定 (RCW_SINGLE)
+            by = np.asarray(by_rows, dtype=float).ravel()
         cy = _mcolon(dy / 2, dy, D - dy / 2)
 
         xnlmax = 10
@@ -357,42 +533,48 @@ def SA_RW4_HMD(Nd, Form, steelbar, HOOP, Fc, timecase,
                       ((Form[0] * Form[1] - num * a) / n + num * a) * (rfc[timecase2 - 1, 0]))
         maxN[1] = num * a * rfc[timecase2 - 1, 0]
 
+        _legacy = _nm_legacy()
         while True:
-            bfmax = 0; bf = by - xn
-
-            bfmax = np.max(np.abs(bf))
-            if bf.size > 0 and np.all(bf == 0):  # NOTE: MATLABの if bf==0 はベクトル全要素が0のとき真
-                bf = np.inf
+            if not _legacy:
+                # 原典バグ修正 2026-12-08 (rc_check.RC4_NM_FIX): 平面保持
+                Ny, M_AL = _nm_plane_NM(by, ai, xn, t, D, n, fc, ft)
             else:
-                bf = bf / bfmax
-            cfmax = 0; cf = np.minimum(cy - xn, 0)
-            cfmax = np.max(np.abs(cf))
+                # 2026年12月までの計算 (原典どおり)
+                bfmax = 0; bf = by - xn
 
-            if cfmax == 0:
-                cf = 0
-            else:
-                cf = cf / cfmax
+                bfmax = np.max(np.abs(bf))
+                if bf.size > 0 and np.all(bf == 0):  # NOTE: MATLABの if bf==0 はベクトル全要素が0のとき真
+                    bf = np.inf
+                else:
+                    bf = bf / bfmax
+                cfmax = 0; cf = np.minimum(cy - xn, 0)
+                cfmax = np.max(np.abs(cf))
 
-            if (cfmax * ft / n) > bfmax * fc:
-                bf = bf * fc * n; cf = cf * fc
-            else:
-                bf = bf * ft; cf = cf * ft / n
+                if cfmax == 0:
+                    cf = 0
+                else:
+                    cf = cf / cfmax
 
-            Ny = np.sum(bf * ai)
-            M_AL = np.sum(bf * ai * (by - D / 2))
+                if (cfmax * ft / n) > bfmax * fc:
+                    bf = bf * fc * n; cf = cf * fc
+                else:
+                    bf = bf * ft; cf = cf * ft / n
 
-            Ny = Ny + np.sum(cf * dy * t)
-            M_AL = M_AL + np.sum(cf * dy * t * (cy - D / 2))
+                Ny = np.sum(bf * ai)
+                M_AL = np.sum(bf * ai * (by - D / 2))
 
-            Ny = Ny * -1
+                Ny = Ny + np.sum(cf * dy * t)
+                M_AL = M_AL + np.sum(cf * dy * t * (cy - D / 2))
+
+                Ny = Ny * -1
 
             s = abs(Ny - Nd) / t / D
-            if s < tol:
+            if s < (tol if _legacy else tol * 1e-6):
                 break
 
             if Ny > Nd:
                 xndiv = 0.5 * xndiv
-                if xndiv < 2 * D / ndiv:
+                if xndiv < (2 * D / ndiv if _legacy else D * 1e-12):
                     break
                 xn = xn0 + xndiv
 
@@ -401,6 +583,13 @@ def SA_RW4_HMD(Nd, Form, steelbar, HOOP, Fc, timecase,
                 xn = xn + xndiv
                 if xn > xnlmax * D:
                     break
+
+        if by_rows is not None and not _legacy and M_AL == 0:
+            # 1 列を壁厚の中心に置くと (RCW_SINGLE)、軸引張が鉄筋の引張耐力以上の
+            # とき許容曲げがちょうど 0 になる。検定比が無限大になって後段で
+            # 扱えなくなるのを避けて 1 N·mm とする (軸方向の検定比が 1 以上で、
+            # 曲げの検定比も非常に大きい値になるので NG は変わらない)
+            M_AL = 1.0
 
     # NOTE: 原典118-232行目 (elseif steelbar(1)==2 「端部補強筋のみor縦筋のみ」) は
     #       MATLAB原典でも全行コメントアウトされているため移植対象外
@@ -481,42 +670,48 @@ def SA_RW4_HMD(Nd, Form, steelbar, HOOP, Fc, timecase,
                       ((Form[0] * Form[1] - (num_v * a_v + n_sp * a_sp)) / n + (num_v * a_v + n_sp * a_sp)) * (rfc[timecase2 - 1, 0]))
         maxN[1] = (num_v * a_v + n_sp * a_sp) * rfc[timecase2 - 1, 0]
 
+        _legacy = _nm_legacy()
         while True:
-            bfmax = 0; bf = by - xn
-
-            bfmax = np.max(np.abs(bf))
-            if bf.size > 0 and np.all(bf == 0):  # NOTE: MATLABの if bf==0 はベクトル全要素が0のとき真
-                bf = np.inf
+            if not _legacy:
+                # 原典バグ修正 2026-12-08 (rc_check.RC4_NM_FIX): 平面保持
+                Ny, M_AL = _nm_plane_NM(by, ai, xn, t, D, n, fc, ft)
             else:
-                bf = bf / bfmax
-            cfmax = 0; cf = np.minimum(cy - xn, 0)
-            cfmax = np.max(np.abs(cf))
+                # 2026年12月までの計算 (原典どおり)
+                bfmax = 0; bf = by - xn
 
-            if cfmax == 0:
-                cf = 0
-            else:
-                cf = cf / cfmax
+                bfmax = np.max(np.abs(bf))
+                if bf.size > 0 and np.all(bf == 0):  # NOTE: MATLABの if bf==0 はベクトル全要素が0のとき真
+                    bf = np.inf
+                else:
+                    bf = bf / bfmax
+                cfmax = 0; cf = np.minimum(cy - xn, 0)
+                cfmax = np.max(np.abs(cf))
 
-            if (cfmax * ft / n) > bfmax * fc:
-                bf = bf * fc * n; cf = cf * fc
-            else:
-                bf = bf * ft; cf = cf * ft / n
+                if cfmax == 0:
+                    cf = 0
+                else:
+                    cf = cf / cfmax
 
-            Ny = np.sum(bf * ai)
-            M_AL = np.sum(bf * ai * (by - D / 2))
+                if (cfmax * ft / n) > bfmax * fc:
+                    bf = bf * fc * n; cf = cf * fc
+                else:
+                    bf = bf * ft; cf = cf * ft / n
 
-            Ny = Ny + np.sum(cf * dy * t)
-            M_AL = M_AL + np.sum(cf * dy * t * (cy - D / 2))
+                Ny = np.sum(bf * ai)
+                M_AL = np.sum(bf * ai * (by - D / 2))
 
-            Ny = Ny * -1
+                Ny = Ny + np.sum(cf * dy * t)
+                M_AL = M_AL + np.sum(cf * dy * t * (cy - D / 2))
+
+                Ny = Ny * -1
 
             s = abs(Ny - Nd) / t / D
-            if s < tol:
+            if s < (tol if _legacy else tol * 1e-6):
                 break
 
             if Ny > Nd:
                 xndiv = 0.5 * xndiv
-                if xndiv < 2 * D / ndiv:
+                if xndiv < (2 * D / ndiv if _legacy else D * 1e-12):
                     break
                 xn = xn0 + xndiv
 
@@ -539,9 +734,12 @@ def SA_RW4_HMD(Nd, Form, steelbar, HOOP, Fc, timecase,
 
 # %%%%%%%%%RC■断面柱の許容せん断力算定
 def SA_RW4Qratio(Form, L, steelbar, HOOP, Fc, stress, timecase, QL, qup_wall, RCQ,
-                 h_di_alt=0.0):
+                 h_di_alt=0.0, n_rows=2):
     """msrc/structural_function/RC/RC_section_analysis/wall/SA_RW4Qratio.m の逐語移植.
 
+    n_rows: 壁厚方向の配筋の列数。1 (シングル) のときは横筋を 1 本で数える
+            (原典バグ修正: RCW_SINGLE。2026年12月までの計算のときは原典どおり
+            2 本)。既定の 2 は原典どおり 2 本
     戻り値: (ratio_Q, ALW_Q, Qs1)  ratio_Qは(n,2)のndarray（MATLABと同次元）
     """
     Form = np.atleast_2d(np.asarray(Form, dtype=float))
@@ -576,6 +774,10 @@ def SA_RW4Qratio(Form, L, steelbar, HOOP, Fc, stress, timecase, QL, qup_wall, RC
         aw = Area_steelbar(di_support, 1) + Area_steelbar(h_di_alt, 1)
     else:
         aw = Area_steelbar(di_support, 2)  # Fyせん断補強筋本数
+    if n_rows is not None and _rcw_single_fix(n_rows):
+        # シングル配筋: 横筋は 1 本 (原典バグ修正: RCW_SINGLE。原典は配筋の
+        # 列数によらず 2 本固定。交互配筋のときは 2 径の平均 1 本ぶん)
+        aw = aw / 2.0
 
     # 断面情報（配筋断面積，許容応力度など）
     f_c = ALST_RC_AIJ(Fc)
@@ -630,6 +832,103 @@ def SA_RW4Qratio(Form, L, steelbar, HOOP, Fc, stress, timecase, QL, qup_wall, RC
 # RC梁の断面解析 (RC_ratio_analysis.m ローカルsub_RC4beam_ALWM / SA_RCbeamQratio.m)
 # ===========================================================================
 
+def _rcbeam_strp_rows(strp, ij_select, ij_reverse):
+    """RC梁の検定点(i端・中央・j端)ごとに使うあばら筋の配筋行(0始まり)を返す.
+
+    ユーザー承認による原典(MATLAB)からの変更 2026-12-08 (RCBEAM_STRP_IMJ)。
+    strp: 3x2 [ピッチ, 本数] (行 = 配筋データの i端・中央・j端)。
+    行の選び方は RC_ratio_analysis の主筋 (steelbar_u / steelbar_d) と同じ:
+      ij_select = 0        要素単位。行をそのまま i端・中央・j端 に対応
+      ij_select = 1 / 2 / 3  結合部材の 端 / 中央 / 端 のゾーン。3点とも同じ行
+      ij_select = 1.5 / 2.5  切替要素。両端の検定点は端の行と中央の行、
+                             中央の検定点は2つのうちあばら筋比の大きい方
+      ij_reverse = 1 なら始端側のゾーンが1行目(i端)、それ以外は3行目(j端)
+    切替要素の中央の検定点は主筋と同じ考え方にする。主筋は「本数の多い方」
+    の行なので、あばら筋はあばら筋比 (本数÷ピッチ。径は全行共通) の大きい方
+    の行 (同じ値のときは主筋の >= と同じく端の行)。
+    """
+    if ij_select == 0:
+        return [0, 1, 2]
+    if ij_reverse == 1:
+        r_a, r_b = 0, 2   # 始端側ゾーン(ij_select=1)の行, 終端側ゾーン(3)の行
+    else:
+        r_a, r_b = 2, 0
+
+    def _heavier(r_end, r_mid):
+        # 本数/ピッチ の大きい方。同じなら端の行 (主筋の sum(端) >= sum(中央) と
+        # 同じ向き。割り算を避けて たすき掛け で比べる)
+        if strp[r_end, 1] * strp[r_mid, 0] >= strp[r_mid, 1] * strp[r_end, 0]:
+            return r_end
+        return r_mid
+
+    if ij_select == 1:
+        return [r_a, r_a, r_a]
+    if ij_select == 2:
+        return [1, 1, 1]
+    if ij_select == 3:
+        return [r_b, r_b, r_b]
+    if ij_select == 1.5:
+        return [r_a, _heavier(r_a, 1), 1]
+    if ij_select == 2.5:
+        return [1, _heavier(r_b, 1), r_b]
+    raise ValueError('ij_select の値が不正です: %r' % (ij_select,))
+
+
+def _rcbeam_strp(rcb2, ij_select, ij_reverse, SD, beam_cover, col=14,
+                 kind='RC梁', rows=None):
+    """梁のあばら筋を検定点ごとに並べた HOOP (3x5) を作る (RC・RM・PC梁共用).
+
+    ユーザー承認による原典(MATLAB)からの変更 2026-12-08 (RCBEAM_STRP_IMJ)。
+    戻り値の行 = 検定点 (i端・中央・j端)、列 = [径D, ピッチ, 本数, SD, かぶり]。
+    col: rcb2 のあばら筋径の列 (0始まり)。続く2列がピッチ・本数。
+         RC梁は17列書式の 14、RM梁・PC梁は旧13列書式の 10。
+    kind: 注記に出す部材の呼び名。
+    rows: 検定点ごとに使う配筋行 (0始まり3個) を直接指定する。指定したときは
+          ij_select / ij_reverse を使わない (テーパー断面グループの梁の
+          L/4 ゾーン。RCBEAM_TAPER_ZONE)。
+    径 (ウルボンは読み替え済み) と SD は原典どおり配筋データの1行目から取る。
+    中央・j端の行にあばら筋の入力が無い (ピッチまたは本数が0) ときは、
+    従来どおり i端の値で検定し、注記を出す。
+    """
+    if _nm_legacy():
+        # 2026年12月までの計算 (原典どおり): 3点とも1行目 (i端) のピッチ・
+        # 本数で検定する。中央・j端の入力は見ず、注記も出さない
+        return np.tile(np.array([rcb2[0, col], rcb2[0, col + 1],
+                                 rcb2[0, col + 2], SD, beam_cover],
+                                dtype=float), (3, 1))
+    strp = np.array(rcb2[:, col + 1:col + 3], dtype=float, copy=True)
+    for r, nm in ((1, '中央'), (2, 'j端')):
+        if not (strp[r, 0] > 0 and strp[r, 1] > 0):
+            _warn('注記: %sの%sのあばら筋(ピッチ・本数)が入力されていないため、'
+                  'i端の値で検定しています' % (kind, nm))
+            strp[r, :] = strp[0, :]
+    if np.any(strp != strp[0, :]):
+        RCBEAM_STRP_IMJ['hit'] = True
+        _warn('注記: %sのあばら筋がi端・中央・j端で異なるため、検定点ごとに'
+              '切り替えて検定しています (i端 %g本@%g / 中央 %g本@%g / j端 %g本@%g。'
+              'ユーザー承認による原典(MATLAB)からの変更 2026-12-08。'
+              '原典は常にi端の値)'
+              % (kind, strp[0, 1], strp[0, 0], strp[1, 1], strp[1, 0],
+                 strp[2, 1], strp[2, 0]))
+    if rows is None:
+        rows = _rcbeam_strp_rows(strp, ij_select, ij_reverse)
+    return np.array([[rcb2[0, col], strp[r, 0], strp[r, 1], SD, beam_cover]
+                     for r in rows], dtype=float)
+
+
+def _strp_points(HOOP):
+    """梁のあばら筋 HOOP を検定点ごとの 3x5 にそろえる.
+
+    HOOP が1行 [径D, ピッチ, 本数, SD, かぶり] (原典の書式) なら3点とも同じ値。
+    3x5 なら行 = 検定点 (i端・中央・j端)。径・SD・かぶりは1行目を使う。
+    戻り値: (径D, ピッチ(3), 本数(3), SD, かぶり)
+    """
+    H = np.asarray(HOOP, dtype=float)
+    if H.ndim == 1:
+        H = np.tile(H, (3, 1))
+    return H[0, 0], H[:, 1].copy(), H[:, 2].copy(), H[0, 3], H[0, 4]
+
+
 def sub_RC4beam_ALWM(Form, steelbar_u, steelbar_d, HOOP, Fc, timecase, L43):
     """RC梁の許容曲げモーメント算定（逐語移植）
 
@@ -653,13 +952,13 @@ def sub_RC4beam_ALWM(Form, steelbar_u, steelbar_d, HOOP, Fc, timecase, L43):
     # steelbar_u = [段数，一段目本数，二段目本数，三段目本数，一段目径D，二段目径D，三段目径D，SD，鉄筋間隔（二段配筋の時）]これをi端，中央，j端の三行
     # steelbar_d = [段数，一段目本数，二段目本数，三段目本数，一段目径D，二段目径D，三段目径D，SD，鉄筋間隔（二段配筋の時）]これをi端，中央，j端の三行
     # HOOP=[径D，pitch, n, SD, cover_depth] Fc=[21 1]   %[Fc 普通(0)軽量1種(1)軽量2種(2)を示す]
+    #   (2026-12-08: 検定点ごとの3行でも受ける。_strp_points 参照)
     # stress = [軸力，強軸方向せん断，弱軸方向せん断，強軸まわり曲げモーメント，弱軸まわり曲げモーメント]これをi端，中央，j端の三行
     # timecase：1（長期) 10以上で短期
 
     Form = np.asarray(Form, dtype=float).ravel()
     steelbar_u = np.asarray(steelbar_u, dtype=float)
     steelbar_d = np.asarray(steelbar_d, dtype=float)
-    HOOP = np.asarray(HOOP, dtype=float).ravel()
 
     # %%長短期設定
     if timecase >= 10:
@@ -679,7 +978,8 @@ def sub_RC4beam_ALWM(Form, steelbar_u, steelbar_d, HOOP, Fc, timecase, L43):
     # 配筋情報の入力されたmatファイル呼び出し
     # load bar_table.mat → ヘルパー関数で代替
     # 帯筋情報を読み込み
-    di_support = HOOP[0]; pitch = HOOP[1]; SD_support = HOOP[3]; cover_depth = HOOP[4]
+    # (ユーザー承認による原典からの変更 2026-12-08: ピッチ・本数は検定点ごと)
+    di_support, pitch3, nstrp3, SD_support, cover_depth = _strp_points(HOOP)
 
     # 上端筋，下端筋の鉄筋本数や径，材種など
     num = np.zeros((2, 3))
@@ -829,24 +1129,33 @@ def sub_RC4beam_ALWM(Form, steelbar_u, steelbar_d, HOOP, Fc, timecase, L43):
         # ERROR='引張鉄筋断面積不足（0.4％未満）'
         # stop
 
-    # その３：HOOP間隔の規定
-    if di_support <= 10 and pitch <= max(D / 2, 250):
-        pass
-    elif di_support > 10 and pitch <= max(D / 2, 450):
-        pass
-    else:
-        _warn('STRP筋間隔NG→STRPピッチ%.0fmm，　STRP径：D%.0f，　梁せい：%.0fmm' % (pitch, di_support, D))
-        # stop
+    # その３・その４は検定点ごとのあばら筋で確かめる (ユーザー承認による原典
+    # からの変更 2026-12-08)。同じピッチ・本数の点は1回だけ (3点とも同じなら
+    # 原典と同じ1回)
+    _strp_seen = []
+    for pitch, nstrp in zip(pitch3, nstrp3):
+        if (pitch, nstrp) in _strp_seen:
+            continue
+        _strp_seen.append((pitch, nstrp))
 
-    # その４：せん断補強筋比の規定
-    aw = Area_steelbar(di_support, HOOP[2])  # MATLAB: Area_steelbar(bar_table,di_support,HOOP(3))
+        # その３：HOOP間隔の規定
+        if di_support <= 10 and pitch <= max(D / 2, 250):
+            pass
+        elif di_support > 10 and pitch <= max(D / 2, 450):
+            pass
+        else:
+            _warn('STRP筋間隔NG→STRPピッチ%.0fmm，　STRP径：%s，　梁せい：%.0fmm' % (pitch, _support_name(di_support, SD_support), D))
+            # stop
 
-    if aw / (b * pitch) >= 0.2 / 100:
-        pass
-    else:
-        _warn('せん断補強筋比不足（0.2％未満）　pw=%.2f%%→STRPピッチ%.0fmm，　STRP径：D%.0f，　梁幅b：%.0fmm'
-              % (aw / (b * pitch) * 100, pitch, di_support, b))
-        # stop
+        # その４：せん断補強筋比の規定
+        aw = Area_support(di_support, nstrp, SD_support)  # MATLAB: Area_steelbar(bar_table,di_support,HOOP(3))
+
+        if aw / (b * pitch) >= 0.2 / 100:
+            pass
+        else:
+            _warn('せん断補強筋比不足（0.2％未満）　pw=%.2f%%→STRPピッチ%.0fmm，　STRP径：%s，　梁幅b：%.0fmm'
+                  % (aw / (b * pitch) * 100, pitch, _support_name(di_support, SD_support), b))
+            # stop
 
     # その５：鉄筋かぶりあつ
     if cover_depth >= 40:
@@ -960,13 +1269,16 @@ def SA_RCbeamQratio(Form, L, steelbar_u, steelbar_d, HOOP, Fc, stress, timecase,
     （RCQ が 1,3 以外 → Qs=Qs2）では続行し，Qs1 が必要な経路では ValueError。
 
     返り値: (ratio_Q, ALW_Q) いずれも長さ3のndarray（i端/中央/j端）
+
+    ユーザー承認による原典からの変更 2026-12-08 (RCBEAM_STRP_IMJ):
+    HOOP は検定点ごとの 3x5 (行 = i端/中央/j端) でも受け、許容せん断力を
+    その点のピッチ・本数で算定する。1行 (5要素) なら原典どおり3点とも同じ。
     """
     # %%%%%%%%%RC梁の許容せん断力算定
 
     Form = np.asarray(Form, dtype=float).ravel()
     steelbar_u = np.asarray(steelbar_u, dtype=float)
     steelbar_d = np.asarray(steelbar_d, dtype=float)
-    HOOP = np.asarray(HOOP, dtype=float).ravel()
     stress = np.asarray(stress, dtype=float)
     QL = np.asarray(QL, dtype=float).ravel()  # 列ベクトル → 1次元化（QL'相当の読み替え）
     if qup_beam is None:
@@ -996,9 +1308,10 @@ def SA_RCbeamQratio(Form, L, steelbar_u, steelbar_d, HOOP, Fc, stress, timecase,
 
     # 帯筋情報を読み込み
     # load bar_table.mat → ヘルパー関数で代替
-    di_support = HOOP[0]; pitch = HOOP[1]; SD_support = HOOP[3]; cover_depth = HOOP[4]
+    # (2026-12-08: pitch・aw は検定点 i端/中央/j端 ごとの長さ3)
+    di_support, pitch, nstrp3, SD_support, cover_depth = _strp_points(HOOP)
     wft = ALST_steelbar_KJ([di_support, SD_support])
-    aw = Area_steelbar(di_support, HOOP[2])  # MATLAB: Area_steelbar(bar_table,di_support,HOOP(3))
+    aw = np.array([Area_support(di_support, n_, SD_support) for n_ in nstrp3])  # MATLAB: Area_steelbar(bar_table,di_support,HOOP(3))
 
     # 上端筋，下端筋の鉄筋本数や径，材種など
     num = np.zeros((2, 3))
@@ -1108,7 +1421,7 @@ def SA_RCbeamQratio(Form, L, steelbar_u, steelbar_d, HOOP, Fc, stress, timecase,
         else:
             alph = np.maximum(1, np.minimum(2, 4 / (1 + (Mmax / Qmax / np.max(D - d, axis=0) * 1000))))
         j = 0.875 * np.max(D - d, axis=0)
-        ALW_Q = b * j * (alph * f_c[0, 2] + 0.5 * (min(0.6 / 100, aw / (b * pitch)) - 0.002) * wft[0, 1]) / 10 ** 3
+        ALW_Q = b * j * (alph * f_c[0, 2] + 0.5 * (np.minimum(0.6 / 100, aw / (b * pitch)) - 0.002) * wft[0, 1]) / 10 ** 3
         ALW_Q = ALW_Q  # MATLAB: ALW_Q' （列ベクトル化。1次元ndarrayのため形状不変）
         ratio_Q = np.abs(stress[:, 2]) / ALW_Q
 
@@ -1154,9 +1467,9 @@ def SA_RCbeamQratio(Form, L, steelbar_u, steelbar_d, HOOP, Fc, stress, timecase,
             alph = np.maximum(1, np.minimum(2, 4 / (1 + (Mmax / Qmax / np.max(D - d, axis=0) * 1000))))
         j = (7 / 8) * np.max(D - d, axis=0)
         if SD_support == 1275:
-            ALW_Q = b * j * (alph * f_c[1, 2] + 0.5 * (min(1.0 / 100, aw / (b * pitch)) - 0.001) * wft[1, 1]) / 10 ** 3
+            ALW_Q = b * j * (alph * f_c[1, 2] + 0.5 * (np.minimum(1.0 / 100, aw / (b * pitch)) - 0.001) * wft[1, 1]) / 10 ** 3
         else:
-            ALW_Q = b * j * (alph * f_c[1, 2] + 0.5 * (min(1.2 / 100, aw / (b * pitch)) - 0.002) * wft[1, 1]) / 10 ** 3  # 230131安全性確保のための検討で、2/3αsfs=>αsfsに変更(kunie)
+            ALW_Q = b * j * (alph * f_c[1, 2] + 0.5 * (np.minimum(1.2 / 100, aw / (b * pitch)) - 0.002) * wft[1, 1]) / 10 ** 3  # 230131安全性確保のための検討で、2/3αsfs=>αsfsに変更(kunie)
         ALW_Q = ALW_Q  # MATLAB: ALW_Q'
         ratio_Q = Qs / ALW_Q
 
@@ -1191,6 +1504,105 @@ def get_RC_slender(a):
         up_slender = 1.75
         _warn('柱の細長比規定チェック！(最大の25として検定)')
     return up_slender
+
+
+# ---------------------------------------------------------------------------
+# RC柱 (矩形) の許容曲げ (N–M関係) の計算の修正。原典バグ修正
+# ユーザー承認による原典(MATLAB)からの変更 2026-12-08 (RC4_NM_FIX)
+# ---------------------------------------------------------------------------
+# 原典 (SA_RC4_HMD.m / SA_RC4_HMD_yose.m) は、中立軸を仮定したあと
+#   鉄筋の応力       = (中立軸からの距離 ÷ 最も遠い鉄筋までの距離) × 許容値
+#   コンクリートの応力 = (中立軸からの距離 ÷ 圧縮縁までの距離)     × 許容値
+# と別々に基準化していた。このため鉄筋とコンクリートで曲率 (ひずみの勾配) が
+# そろわず (平面保持になっていない)、許容曲げが平面保持の計算より大きく出る
+# ことが多かった (危険側)。断面・配筋・軸力を広く振った 2,880 通りの比較では
+# 旧/修正後 = 中央値 1.04、9割が 1.00〜1.16、最大 1.40。主筋の多い断面の
+# 軸力ゼロ付近などでは逆に小さく出る場合もある (最小 0.83)。
+# 修正後は、同じ曲率で 鉄筋 = n×k×距離、コンクリート = k×距離 とし、
+# k は「圧縮縁のコンクリートが fc」「最も遠い鉄筋が ft」の先に達する方で決める。
+# あわせて、軸力のつり合いの打ち切り (原典は中立軸の刻みが D/100 を切ると、
+# つり合っていなくても止める。そのとき軸力は設計値より圧縮側にずれている) を
+# やめてつり合うまで詰め、fc を当てる位置を「縁に最も近い分割の中心」から
+# 「断面の縁」に直した。
+# コンクリートの圧縮力も、D/200 の分割の中心で代表するのをやめて式で積分する
+# (壁柱のように長い断面で圧縮域が浅いと、分割では誤差が出るため)。
+# 軸方向の許容耐力 (maxN) の式は変えていない。
+# 'legacy' を True にすると 2026年12月までの計算 (原典どおり) に戻る。設定は
+# 実行ごとに ratio_pipeline.run_steel_check が set_rc_column_nm_legacy で
+# 入れ直す (既定 False = 修正後)。画面は断面検定タブの詳細設定のチェック。
+# RC壁柱 (SA_RW4_HMD。配筋の無いRC断面・壁式面内曲げ・板壁の検定でも使う)・
+# RM柱 (rm_check.SA_RM4_HMD)・SRC柱のRC部分 (src_check.SA_RC4_SRC_HMD) も
+# 原典は同じ式なので、同じ直し方・同じ切り替えにしている (_nm_legacy /
+# _nm_plane_NM)。
+RC4_NM_FIX = {'legacy': False, 'noted': False}
+
+
+def set_rc_column_nm_legacy(legacy=False):
+    """RC柱・壁の断面算定を 2026年12月までの計算 (原典どおり) にするかどうかを入れ直す."""
+    RC4_NM_FIX['legacy'] = bool(legacy)
+    RC4_NM_FIX['noted'] = False
+
+
+def _nm_legacy():
+    """RC柱・壁の断面算定を 2026年12月までの計算で行うかどうか。旧計算なら注記を 1 回出す.
+
+    対象は許容曲げ (RC4_NM_FIX)、シングル配筋の壁 (RCW_SINGLE)、壁の縦筋の
+    本数の数え方 (RCW_COUNT: rcw_input_row)、壁の面内曲げの縦筋位置
+    (RCW_ENDPOS: _rcw_end_hoop)、コンクリートの許容せん断応力度
+    (RC_FS049: ALST_RC_AIJ)、ウルボンのあばら筋・帯筋の断面積と呼び名
+    (ULBON_AREA: Area_support / _support_name)、RC梁・RM梁・PC梁のあばら筋の
+    i端・中央・j端 の切替 (RCBEAM_STRP_IMJ: _rcbeam_strp)
+    """
+    legacy = RC4_NM_FIX['legacy']
+    if legacy and not RC4_NM_FIX['noted']:
+        RC4_NM_FIX['noted'] = True
+        _warn('注記: RC柱・壁の断面算定を、詳細設定の指定により 2026年12月までの'
+              '計算 (原典(MATLAB)どおり) で行っています。RC柱・RC壁柱・RM柱・'
+              'SRC柱のRC部分の許容曲げ(N-M関係)は、鉄筋とコンクリートの応力を'
+              '別々に基準化する式 (平面保持の計算より大きめに出ることが多い)。'
+              'シングル配筋の壁は、せん断の横筋を 2 本、面外曲げの縦筋を両面に'
+              '1 列ずつあるものとして数える (鉄筋を 2 倍に数える)。'
+              '壁の縦筋の本数 (径とピッチから自動) は、壁長から壁厚を引いた'
+              '長さをピッチで割って数える (壁厚に比べて短い壁は 4 に固定)。'
+              '壁の面内曲げの縦筋は、壁の両端から壁厚/2 より内側に並べる。'
+              'コンクリートの許容せん断応力度は min(Fc/30, 0.5+Fc/100) '
+              '(RC規準は 0.49+Fc/100。Fc が 21 を超えると約 1% 大きい)。'
+              'ウルボンのあばら筋・帯筋の断面積は、U10.7 を D10 の 71.3mm2、'
+              'U12.6 を D13 の 127mm2 とする (公称断面積は 90・125mm2)。'
+              'RC梁・RM梁・PC梁のあばら筋 (ピッチ・本数) は、常に i端 の'
+              '入力値で3点とも検定する (中央・j端 の入力は使わない)')
+    return legacy
+
+
+def _nm_plane_NM(by, ai, xn, b, D, n, fc, ft):
+    """平面保持での軸力と曲げ (原典バグ修正 2026-12-08: RC4_NM_FIX).
+
+    by: 鉄筋位置 (圧縮縁から)、ai: その断面積、xn: 中立軸位置、b・D: 幅・せい。
+    同じ曲率 k で 鉄筋 = n×k×距離、コンクリート = k×距離 とし、k は
+    圧縮縁 (断面の縁) のコンクリート = fc、最も遠い鉄筋 = ft の小さい方。
+    コンクリートは圧縮域 (縁〜中立軸、断面内) の応力を分割せずに式で積分する
+    (原典は D/200 の分割の中心で代表。圧縮域が浅いと誤差が出る)。
+    戻り値: (軸力 [圧縮が正], 断面中心まわりの曲げ)
+    """
+    bf = by - xn
+    bfmax = np.max(np.abs(bf)) if np.size(bf) else 0.0
+    k = np.inf
+    if xn > 0:
+        k = fc / xn
+    if bfmax > 0:
+        k = min(k, ft / (n * bfmax))
+    sb = bf * (n * k)                       # 鉄筋の応力 (引張が正)
+    Ny = -np.sum(sb * ai)
+    M_AL = np.sum(sb * ai * (by - D / 2))
+    c = min(max(xn, 0.0), D)                # 圧縮域の深さ
+    if c > 0:
+        s0 = k * xn                         # 縁の圧縮応力
+        s1 = k * (xn - c)                   # 圧縮域の端の圧縮応力 (全断面圧縮なら正)
+        C = b * c * (s0 + s1) / 2
+        yc = c * (s0 + 2 * s1) / (3 * (s0 + s1))   # 合力の位置 (縁から)
+        Ny = Ny + C
+        M_AL = M_AL + C * (D / 2 - yc)
+    return Ny, M_AL
 
 
 def _SA_RC4_HMD_core(Nd, Form, steelbar, HOOP, Fc, timecase, by):
@@ -1246,42 +1658,52 @@ def _SA_RC4_HMD_core(Nd, Form, steelbar, HOOP, Fc, timecase, by):
                   ((Form[0] * Form[1] - num * a) / n + num * a) * (rfc[timecase2 - 1, 0]))
     maxN[1] = num * a * rfc[timecase2 - 1, 0]
 
+    _legacy = _nm_legacy()
+
     while True:
-        bfmax = 0; bf = by - xn
-
-        bfmax = np.max(np.abs(bf))
-        if bf.size > 0 and np.all(bf == 0):  # NOTE: MATLABの if bf==0 は全要素0のとき真
-            bf = np.inf
+        if not _legacy:
+            # 原典バグ修正 2026-12-08 (RC4_NM_FIX): 平面保持
+            Ny, M_AL = _nm_plane_NM(by, ai, xn, b, D, n, fc, ft)
         else:
-            bf = bf / bfmax
-        cfmax = 0; cf = np.minimum(cy - xn, 0)
-        cfmax = np.max(np.abs(cf))
+            # 2026年12月までの計算 (原典どおり)
+            bfmax = 0; bf = by - xn
 
-        if cfmax == 0:
-            cf = 0
-        else:
-            cf = cf / cfmax
+            bfmax = np.max(np.abs(bf))
+            if bf.size > 0 and np.all(bf == 0):  # NOTE: MATLABの if bf==0 は全要素0のとき真
+                bf = np.inf
+            else:
+                bf = bf / bfmax
+            cfmax = 0; cf = np.minimum(cy - xn, 0)
+            cfmax = np.max(np.abs(cf))
 
-        if (cfmax * ft / n) > bfmax * fc:
-            bf = bf * fc * n; cf = cf * fc
-        else:
-            bf = bf * ft; cf = cf * ft / n
+            if cfmax == 0:
+                cf = 0
+            else:
+                cf = cf / cfmax
 
-        Ny = np.sum(bf * ai)
-        M_AL = np.sum(bf * ai * (by - D / 2))
+            if (cfmax * ft / n) > bfmax * fc:
+                bf = bf * fc * n; cf = cf * fc
+            else:
+                bf = bf * ft; cf = cf * ft / n
 
-        Ny = Ny + np.sum(cf * dy * b)
-        M_AL = M_AL + np.sum(cf * dy * b * (cy - D / 2))
+            Ny = np.sum(bf * ai)
+            M_AL = np.sum(bf * ai * (by - D / 2))
 
-        Ny = Ny * -1
+            Ny = Ny + np.sum(cf * dy * b)
+            M_AL = M_AL + np.sum(cf * dy * b * (cy - D / 2))
+
+            Ny = Ny * -1
 
         s = abs(Ny - Nd) / b / D
-        if s < tol:
+        if s < (tol if _legacy else tol * 1e-6):
             break
 
         if Ny > Nd:
             xndiv = 0.5 * xndiv
-            if xndiv < 2 * D / ndiv:
+            # 原典は中立軸の刻みが 2D/ndiv (=D/100) を切ると、軸力のつり合いが
+            # 取れていなくても打ち切る (そのとき軸力は設計値より圧縮側)。
+            # 修正後はつり合うまで詰める (原典バグ修正 2026-12-08: RC4_NM_FIX)
+            if xndiv < (2 * D / ndiv if _legacy else D * 1e-12):
                 break
             xn = xn0 + xndiv
 
@@ -1373,8 +1795,8 @@ def SA_RC4columnQratio(Form, L, steelbar, HOOP, Fc, stress, timecase, QL,
     di_support = HOOP[0]; pitch = HOOP[1]; SD_support = HOOP[4]; cover_depth = HOOP[5]
     wft = ALST_steelbar_KJ([di_support, SD_support])
     aw = np.zeros(2)
-    aw[0] = Area_steelbar(di_support, HOOP[3])  # Fyせん断補強筋本数
-    aw[1] = Area_steelbar(di_support, HOOP[2])  # Fzせん断補強筋数
+    aw[0] = Area_support(di_support, HOOP[3], SD_support)  # Fyせん断補強筋本数
+    aw[1] = Area_support(di_support, HOOP[2], SD_support)  # Fzせん断補強筋数
 
     # steelbar = [type 総本数num_steel，径D，せい方向本数nv，幅方向本数nh, SD]
     num = steelbar[1]; di_main = steelbar[2]; nv = steelbar[3]; nh = steelbar[4]; SD_main = steelbar[5]
@@ -1412,7 +1834,7 @@ def SA_RC4columnQratio(Form, L, steelbar, HOOP, Fc, stress, timecase, QL,
         _warn('せん断補強筋比不足（0.2％未満）　pw='
               + _num2str(np.min(aw / (np.array([D, b]) * pitch)) * 100, '%15.2f')
               + '%→HOOPピッチ' + _num2str(pitch, '%15.0f')
-              + 'mm，　HOOP径：D' + _num2str(di_support, '%15.0f')
+              + 'mm，　HOOP径：' + _support_name(di_support, SD_support)
               + '，　柱幅b：' + _num2str(b, '%15.0f')
               + 'mm，　柱せいD：' + _num2str(D, '%15.0f') + 'mm')
 
@@ -1666,8 +2088,8 @@ def SA_RCSR_Qratio(Form, L, steelbar, HOOP, Fc, stress, timecase, QL,
     di_support = HOOP[0]; pitch = HOOP[1]; SD_support = HOOP[4]; cover_depth = HOOP[5]
     wft = ALST_steelbar_KJ([di_support, SD_support])
     aw = np.zeros(2)
-    aw[0] = Area_steelbar(di_support, HOOP[3])  # Fyせん断補強筋本数
-    aw[1] = Area_steelbar(di_support, HOOP[2])  # Fzせん断補強筋数
+    aw[0] = Area_support(di_support, HOOP[3], SD_support)  # Fyせん断補強筋本数
+    aw[1] = Area_support(di_support, HOOP[2], SD_support)  # Fzせん断補強筋数
 
     num = steelbar[0]; di_main = steelbar[1]; SD_main = steelbar[2]
 
@@ -1695,7 +2117,7 @@ def SA_RCSR_Qratio(Form, L, steelbar, HOOP, Fc, stress, timecase, QL,
         _warn('せん断補強筋比不足（0.2％未満）　pw='
               + _num2str(np.min(aw / (D * pitch)) * 100, '%15.2f')
               + '%→HOOPピッチ' + _num2str(pitch, '%15.0f')
-              + 'mm，　HOOP径：D' + _num2str(di_support, '%15.0f')
+              + 'mm，　HOOP径：' + _support_name(di_support, SD_support)
               + '，　柱幅DR：' + _num2str(D, '%15.0f') + 'mm')
 
     ratio_Q = np.zeros((3, 2))
@@ -1784,7 +2206,9 @@ def SA_RW4_HMD_text(ele_length, steelbar_y, steelbar_z, HOOP, Fc, stress, timeca
     軸力(N)＋曲げ(MM)，せん断(Q)に対する断面算定
     """
     S = np.asarray(stress, dtype=float)
-    A_HOOP = np.concatenate([np.asarray(HOOP, dtype=float).ravel()[:5], [sectionsize[0] / 2]])
+    _sz = np.asarray(steelbar_z, dtype=float).ravel()
+    A_HOOP = _rcw_end_hoop(HOOP, sectionsize[0], _sz[2],
+                           _sz[6] if walldesign_index == 2 else None)
     e = np.zeros(3)
     M_AL = np.zeros((3, 2))
     ratio_output = np.zeros((3, 4))
@@ -1795,7 +2219,8 @@ def SA_RW4_HMD_text(ele_length, steelbar_y, steelbar_z, HOOP, Fc, stress, timeca
         else:
             e[ie - 1] = abs(S[ie - 1, 3]) / S[ie - 1, 0] * 1000
         M_AL[ie - 1, 0] = SA_RW4_HMD(S[ie - 1, 0], Form_y, steelbar_y, HOOP, Fc, timecase,
-                                     v_di_alt=v_di_alt)[0]
+                                     v_di_alt=v_di_alt,
+                                     by_rows=_rcw_rows_by(v_num, sectionsize[0]))[0]
         if e[ie - 1] == 0:
             if S[ie - 1, 0] > 0:  # 圧縮
                 ratio_output[ie - 1, 0] = abs(S[ie - 1, 3]) * 10 ** 6 / abs(M_AL[ie - 1, 0])
@@ -1823,7 +2248,7 @@ def SA_RW4_HMD_text(ele_length, steelbar_y, steelbar_z, HOOP, Fc, stress, timeca
 
     # せん断(Q)に対する断面算定
     ratio_Q, ALW_Q, Qs1 = SA_RW4Qratio(Form_Q, ele_length, steelbar_y, HOOP, Fc, stress, timecase, QL, qup_wall, RCQ,
-                                       h_di_alt=h_di_alt)
+                                       h_di_alt=h_di_alt, n_rows=v_num)
     ratio_output[:, 2:4] = np.asarray(ratio_Q, dtype=float)
     ratio_output[:, 2:4] = ratio_output[:, 2:4] / reduction
     ratio_output[1, :] = 0
@@ -1942,6 +2367,15 @@ def SA_RW4_HMD_text(ele_length, steelbar_y, steelbar_z, HOOP, Fc, stress, timeca
         elif method_rcw == 3:
             text.append('縦端部補強筋両側合計：' + _num2str(nsp) + '-D' + _num2str(di_sp) + '　縦筋 :' + _num2str(v_num) + '-D' + _num2str(di_main) + _v_alt + '@' + _num2str(v_pitch) + '　横筋　：' + _num2str(v_num) + '-D' + _num2str(di_support) + _h_alt + '@' + _num2str(pitch))
 
+    if not _nm_legacy() and not (walldesign_index == 2 and method_rcw == 1):
+        # RCW_ENDPOS: 面内曲げで使う、壁端から 1 本目の縦筋までの距離
+        _hp = np.asarray(HOOP, dtype=float).ravel()
+        _x1, _rbend, _rbar = _rcw_end_pos(
+            _hp, _sz[6] if walldesign_index == 2 else _sz[2])
+        text.append('面内曲げの縦筋位置　：壁端から' + _num2str(_x1, '%15.1f') + 'mm（かぶり' + _num2str(_hp[5])
+                    + '＋横筋最外径' + _num2str(outf_steelbar_JIS(_hp[0]))
+                    + ('＋横筋の折曲げ内法半径' + _num2str(_rbend, '%15.1f') if _rbend >= _rbar
+                       else '＋縦筋の半径' + _num2str(_rbar, '%15.1f')) + '）')
     text.append('　　')
     text.append('　　')
     text.append('*****使用材料（鉄筋およびコンクリート）*****')
@@ -2144,11 +2578,15 @@ def SA_RCbeamratio_text(Form, ele_length, steelbar_u, steelbar_d, STRP, Fc, stre
         dd = np.zeros((2, 3)) + np.array([[D[0], D[1], D[2]], [D[0], D[1], D[2]]])  # 二段配筋の際には1000が書き換えられる．
 
     # あばら筋情報を読み込み
-    di_support = STRP[0]
-    pitch = STRP[1]
-    SD_support = STRP[3]
-    cover_depth = STRP[4]
-    aw = Area_steelbar(di_support, STRP[2])
+    # ユーザー承認による原典からの変更 2026-12-08 (RCBEAM_STRP_IMJ):
+    # ピッチ・本数は検定点ごと。3点とも同じなら原典と同じ1行で書き、
+    # 違うときは (i端)(中央)(j端) を付けて3行で書く
+    di_support, pitch3, nstrp3, SD_support, cover_depth = _strp_points(STRP)
+    if np.all(pitch3 == pitch3[0]) and np.all(nstrp3 == nstrp3[0]):
+        strp_pts = [('', pitch3[0], nstrp3[0])]
+    else:
+        strp_pts = [(nm, pitch3[k], nstrp3[k])
+                    for k, nm in enumerate(('(i端)', '(中央)', '(j端)'))]
 
     # 上端筋，下端筋の鉄筋本数や径，材種など
     num = np.vstack([su[:, 1:4].sum(axis=1), sd[:, 1:4].sum(axis=1)])
@@ -2243,15 +2681,16 @@ def SA_RCbeamratio_text(Form, ele_length, steelbar_u, steelbar_d, STRP, Fc, stre
     text.append('(中央)主筋配筋：' + _num2str(num[1, 1]) + '(' + _num2str(sd[1, 0]) + ')-D' + _num2str(di_main[1, 1]))
     text.append('(j端)主筋配筋：' + _num2str(num[1, 2]) + '(' + _num2str(sd[2, 0]) + ')-D' + _num2str(di_main[1, 2]))
     text.append('　　')
-    if SD_support == 1275:
-        if di_support == 10:
-            text.append('あばら筋：' + _num2str(STRP[2]) + '-U10.7@' + _num2str(pitch))
-        elif di_support == 13:
-            text.append('あばら筋：' + _num2str(STRP[2]) + '-U12.6@' + _num2str(pitch))
-        elif di_support == 9:
-            text.append('あばら筋：' + _num2str(STRP[2]) + '-U9.0@' + _num2str(pitch))
-    else:
-        text.append('あばら筋：' + _num2str(STRP[2]) + '-D' + _num2str(di_support) + '@' + _num2str(pitch))
+    for _pt, pitch, _nstrp in strp_pts:
+        if SD_support == 1275:
+            if di_support == 10:
+                text.append(_pt + 'あばら筋：' + _num2str(_nstrp) + '-U10.7@' + _num2str(pitch))
+            elif di_support == 13:
+                text.append(_pt + 'あばら筋：' + _num2str(_nstrp) + '-U12.6@' + _num2str(pitch))
+            elif di_support == 9:
+                text.append(_pt + 'あばら筋：' + _num2str(_nstrp) + '-U9.0@' + _num2str(pitch))
+        else:
+            text.append(_pt + 'あばら筋：' + _num2str(_nstrp) + '-D' + _num2str(di_support) + '@' + _num2str(pitch))
     text.append('　　')
     text.append('*****使用材料（鉄筋およびコンクリート）*****')
     if SD_support == 1275:
@@ -2344,29 +2783,32 @@ def SA_RCbeamratio_text(Form, ele_length, steelbar_u, steelbar_d, STRP, Fc, stre
     # その３：STRP間隔の規定
     text.append('　　')
     text.append('あばら筋径・間隔の規定')
-    if di_support <= 10 and pitch <= min(np.min(np.asarray(D) * 3 / 4), 250):
-        text.append('あばら筋径：D' + _num2str(di_support) + '　あばら筋間隔：' + _num2str(pitch) + '　"OK(せいの3/4かつ250mm以下)"')
-    elif di_support > 10 and pitch <= min(np.min(np.asarray(D) * 3 / 4), 450):
-        text.append('あばら筋径：D' + _num2str(di_support) + '　あばら筋間隔：' + _num2str(pitch) + '　"OK(せいの3/4かつ450mm以下)"')
-    else:
-        if np.ndim(D) == 0:
-            D_str = _num2str(D, '%15.0f')
+    for _pt, pitch, _nstrp in strp_pts:  # 2026-12-08: 検定点ごと (同じなら1回)
+        if di_support <= 10 and pitch <= min(np.min(np.asarray(D) * 3 / 4), 250):
+            text.append(_pt + 'あばら筋径：' + _support_name(di_support, SD_support) + '　あばら筋間隔：' + _num2str(pitch) + '　"OK(せいの3/4かつ250mm以下)"')
+        elif di_support > 10 and pitch <= min(np.min(np.asarray(D) * 3 / 4), 450):
+            text.append(_pt + 'あばら筋径：' + _support_name(di_support, SD_support) + '　あばら筋間隔：' + _num2str(pitch) + '　"OK(せいの3/4かつ450mm以下)"')
         else:
-            D_str = (''.join(['%15.0f' % x for x in np.asarray(D).ravel()])).strip()
-        text.append('あばら筋径：D' + _num2str(di_support) + '　あばら筋間隔：' + _num2str(pitch) + '　"あばら筋間隔NG"　梁せい：' + D_str + 'mm')
-        # stop
+            if np.ndim(D) == 0:
+                D_str = _num2str(D, '%15.0f')
+            else:
+                D_str = (''.join(['%15.0f' % x for x in np.asarray(D).ravel()])).strip()
+            text.append(_pt + 'あばら筋径：' + _support_name(di_support, SD_support) + '　あばら筋間隔：' + _num2str(pitch) + '　"あばら筋間隔NG"　梁せい：' + D_str + 'mm')
+            # stop
 
     # その４：せん断補強筋比の規定
     text.append('　　')
     text.append('せん断補強筋比の規定(0.2％以上)')
-    text.append('あばら筋の仕様：' + _num2str(STRP[2]) + '-D' + _num2str(di_support) + '@' + _num2str(pitch))
+    for _pt, pitch, _nstrp in strp_pts:  # 2026-12-08: 検定点ごと (同じなら1回)
+        aw = Area_support(di_support, _nstrp, SD_support)
+        text.append(_pt + 'あばら筋の仕様：' + _num2str(_nstrp) + '-' + _support_name(di_support, SD_support) + '@' + _num2str(pitch))
 
-    if aw / (np.min(np.asarray(b)) * pitch) >= 0.2 / 100:
-        text.append('梁せい方向のせん断補強筋比' + _num2str(aw / (np.min(np.asarray(b)) * pitch) * 100, '%15.2f') + '\\%＞0.2\\%：OK')
-    else:
-        text.append('梁せい方向のせん断補強筋比' + _num2str(aw / (np.min(np.asarray(b)) * pitch) * 100, '%15.2f') + '\\%＜0.2\\%：NG')
-        _warn('せん断補強筋比不足（0.2％未満）　pw=' + _num2str(aw / (np.min(np.asarray(b)) * pitch) * 100, '%15.2f') + '\\%→STRPピッチ' + _num2str(pitch, '\\%15.0f') +
-              'mm，　STRP径：D' + _num2str(di_support, '\\%15.0f') + '，　梁幅b：' + _num2str(np.min(np.asarray(b)), '%15.0f') + 'mm')
+        if aw / (np.min(np.asarray(b)) * pitch) >= 0.2 / 100:
+            text.append(_pt + '梁せい方向のせん断補強筋比' + _num2str(aw / (np.min(np.asarray(b)) * pitch) * 100, '%15.2f') + '\\%＞0.2\\%：OK')
+        else:
+            text.append(_pt + '梁せい方向のせん断補強筋比' + _num2str(aw / (np.min(np.asarray(b)) * pitch) * 100, '%15.2f') + '\\%＜0.2\\%：NG')
+            _warn('せん断補強筋比不足（0.2％未満）　pw=' + _num2str(aw / (np.min(np.asarray(b)) * pitch) * 100, '%15.2f') + '\\%→STRPピッチ' + _num2str(pitch, '\\%15.0f') +
+                  'mm，　STRP径：' + (_support_name(di_support, SD_support) if SD_support == 1275 and not _nm_legacy() else 'D' + _num2str(di_support, '\\%15.0f')) + '，　梁幅b：' + _num2str(np.min(np.asarray(b)), '%15.0f') + 'mm')
     # その５：鉄筋かぶりあつ
     text.append('　　')
     text.append('鉄筋かぶりの規定(40mm)')
@@ -2575,8 +3017,8 @@ def SA_RC4columnratioHMD_text(Form_y, Form_z, ele_length, steelbar_y,
     di_support = HOOP[0]; pitch = HOOP[1]; SD_support = HOOP[4]; cover_depth = HOOP[5]
 
     aw = np.zeros(2)
-    aw[0] = Area_steelbar(di_support, HOOP[3])  # Fyせん断補強筋本数
-    aw[1] = Area_steelbar(di_support, HOOP[2])  # Fzせん断補強筋数
+    aw[0] = Area_support(di_support, HOOP[3], SD_support)  # Fyせん断補強筋本数
+    aw[1] = Area_support(di_support, HOOP[2], SD_support)  # Fzせん断補強筋数
 
     # 主筋情報：steelbar = [type 総本数num_steel，径D，せい方向本数nv，幅方向本数nh, SD]
     num = steelbar_y[1]; di_main = steelbar_y[2]; nv = steelbar_y[3]; nh = steelbar_y[4]; SD_main = steelbar_y[5]
@@ -2690,20 +3132,20 @@ def SA_RC4columnratioHMD_text(Form_y, Form_z, ele_length, steelbar_y,
     text.append('　　')
     text.append('＊HOOP筋径・間隔の規定')
     if di_support == 10 and pitch <= 100:
-        text.append('HOOP筋径　：D' + _num2str(di_support) + '　HOOP筋間隔　：'
+        text.append('HOOP筋径　：' + _support_name(di_support, SD_support) + '　HOOP筋間隔　：'
                     + _num2str(pitch) + '　OK')
     elif di_support > 10 and pitch <= 200:
-        text.append('HOOP筋径　：D' + _num2str(di_support) + '　HOOP筋間隔　：'
+        text.append('HOOP筋径　：' + _support_name(di_support, SD_support) + '　HOOP筋間隔　：'
                     + _num2str(pitch) + '　OK')
     else:
         _warn('帯筋間隔NG')
-        text.append('HOOP筋径　：D' + _num2str(di_support) + '　HOOP筋間隔　：'
+        text.append('HOOP筋径　：' + _support_name(di_support, SD_support) + '　HOOP筋間隔　：'
                     + _num2str(pitch) + '　帯筋間隔NG')
 
     # その４：せん断補強筋比の規定
     text.append('　　')
     text.append('＊せん断補強筋比の規定(0.2％以上)')
-    text.append('HOOP筋の仕様　：D' + _num2str(di_support) + '@' + _num2str(pitch))
+    text.append('HOOP筋の仕様　：' + _support_name(di_support, SD_support) + '@' + _num2str(pitch))
 
     if np.min(aw / (np.array([D, b]) * pitch)) >= 0.2 / 100:
         text.append('柱幅方向のせん断補強筋比　：' + _num2str(aw[0] / (D * pitch) * 100, '%15.2f')
@@ -2714,7 +3156,7 @@ def SA_RC4columnratioHMD_text(Form_y, Form_z, ele_length, steelbar_y,
         _warn('せん断補強筋比不足（0.2％未満）　pw='
               + _num2str(np.min(aw / (np.array([D, b]) * pitch)) * 100, '%15.2f')
               + '%→HOOPピッチ' + _num2str(pitch, '%15.0f')
-              + 'mm，　HOOP径：D' + _num2str(di_support, '%15.0f')
+              + 'mm，　HOOP径：' + _support_name(di_support, SD_support)
               + '，　柱幅b：' + _num2str(b, '%15.0f')
               + 'mm，　柱せいD：' + _num2str(D, '%15.0f') + 'mm')
         text.append('柱幅方向のせん断補強筋比　：' + _num2str(aw[0] / (D * pitch) * 100, '%15.2f')
@@ -2884,8 +3326,8 @@ def SA_RCSR_columnratio_text(Form, ele_length, steelbar, HOOP, Fc, stress,
     di_support = HOOP[0]; pitch = HOOP[1]; SD_support = HOOP[4]; cover_depth = HOOP[5]
 
     aw = np.zeros(2)
-    aw[0] = Area_steelbar(di_support, HOOP[3])  # Fyせん断補強筋本数
-    aw[1] = Area_steelbar(di_support, HOOP[2])  # Fzせん断補強筋数
+    aw[0] = Area_support(di_support, HOOP[3], SD_support)  # Fyせん断補強筋本数
+    aw[1] = Area_support(di_support, HOOP[2], SD_support)  # Fzせん断補強筋数
 
     # 主筋情報：steelbar
     # 柱主筋の重心の縁距離
@@ -2976,20 +3418,20 @@ def SA_RCSR_columnratio_text(Form, ele_length, steelbar, HOOP, Fc, stress,
     text.append('　　')
     text.append('＊HOOP筋径・間隔の規定')
     if di_support == 10 and pitch <= 100:
-        text.append('HOOP筋径　：D' + _num2str(di_support) + '　HOOP筋間隔　：'
+        text.append('HOOP筋径　：' + _support_name(di_support, SD_support) + '　HOOP筋間隔　：'
                     + _num2str(pitch) + '　OK')
     elif di_support > 10 and pitch <= 200:
-        text.append('HOOP筋径　：D' + _num2str(di_support) + '　HOOP筋間隔　：'
+        text.append('HOOP筋径　：' + _support_name(di_support, SD_support) + '　HOOP筋間隔　：'
                     + _num2str(pitch) + '　OK')
     else:
         _warn('帯筋間隔NG')
-        text.append('HOOP筋径　：D' + _num2str(di_support) + '　HOOP筋間隔　：'
+        text.append('HOOP筋径　：' + _support_name(di_support, SD_support) + '　HOOP筋間隔　：'
                     + _num2str(pitch) + '　帯筋間隔NG')
 
     # その４：せん断補強筋比の規定
     text.append('　　')
     text.append('＊せん断補強筋比の規定(0.2％以上)')
-    text.append('HOOP筋の仕様　：D' + _num2str(di_support) + '@' + _num2str(pitch))
+    text.append('HOOP筋の仕様　：' + _support_name(di_support, SD_support) + '@' + _num2str(pitch))
 
     if np.min(aw / (D * pitch)) >= 0.2 / 100:
         text.append('柱幅方向のせん断補強筋比　：' + _num2str(aw[0] / (D * pitch) * 100, '%15.2f')
@@ -3000,7 +3442,7 @@ def SA_RCSR_columnratio_text(Form, ele_length, steelbar, HOOP, Fc, stress,
         _warn('せん断補強筋比不足（0.2％未満）　pw='
               + _num2str(np.min(aw / (D * pitch)) * 100, '%15.2f')
               + '％→HOOPピッチ' + _num2str(pitch, '%15.0f')
-              + 'mm，　HOOP径：D' + _num2str(di_support, '%15.0f')
+              + 'mm，　HOOP径：' + _support_name(di_support, SD_support)
               + '，　柱幅D：' + _num2str(D, '%15.0f') + 'mm')
         text.append('柱幅方向のせん断補強筋比　：' + _num2str(aw[0] / (D * pitch) * 100, '%15.2f')
                     + '％＜0.2％　：NG')
@@ -3155,8 +3597,8 @@ def SA_RC4TAPERcolumnratioHMD_text(Form_ymin, Form_y, Form_z, ele_length,
     di_support = HOOP[0]; pitch = HOOP[1]; SD_support = HOOP[4]; cover_depth = HOOP[5]
 
     aw = np.zeros(2)
-    aw[0] = Area_steelbar(di_support, HOOP[3])  # Fyせん断補強筋本数
-    aw[1] = Area_steelbar(di_support, HOOP[2])  # Fzせん断補強筋数
+    aw[0] = Area_support(di_support, HOOP[3], SD_support)  # Fyせん断補強筋本数
+    aw[1] = Area_support(di_support, HOOP[2], SD_support)  # Fzせん断補強筋数
 
     # 主筋情報：steelbar = [type 総本数num_steel，径D，せい方向本数nv，幅方向本数nh, SD]
     num = steelbar_y[1]; di_main = steelbar_y[2]; nv = steelbar_y[3]; nh = steelbar_y[4]; SD_main = steelbar_y[5]
@@ -3260,20 +3702,20 @@ def SA_RC4TAPERcolumnratioHMD_text(Form_ymin, Form_y, Form_z, ele_length,
     text.append('　　')
     text.append('＊HOOP筋径・間隔の規定')
     if di_support == 10 and pitch <= 100:
-        text.append('HOOP筋径　：D' + _num2str(di_support) + '　HOOP筋間隔　：'
+        text.append('HOOP筋径　：' + _support_name(di_support, SD_support) + '　HOOP筋間隔　：'
                     + _num2str(pitch) + '　OK')
     elif di_support > 10 and pitch <= 200:
-        text.append('HOOP筋径　：D' + _num2str(di_support) + '　HOOP筋間隔　：'
+        text.append('HOOP筋径　：' + _support_name(di_support, SD_support) + '　HOOP筋間隔　：'
                     + _num2str(pitch) + '　OK')
     else:
         _warn('帯筋間隔NG')
-        text.append('HOOP筋径　：D' + _num2str(di_support) + '　HOOP筋間隔　：'
+        text.append('HOOP筋径　：' + _support_name(di_support, SD_support) + '　HOOP筋間隔　：'
                     + _num2str(pitch) + '　帯筋間隔NG')
 
     # その４：せん断補強筋比の規定
     text.append('　　')
     text.append('＊せん断補強筋比の規定(0.2％以上)')
-    text.append('HOOP筋の仕様　：D' + _num2str(di_support) + '@' + _num2str(pitch))
+    text.append('HOOP筋の仕様　：' + _support_name(di_support, SD_support) + '@' + _num2str(pitch))
 
     if np.min(aw / (np.array([D, b]) * pitch)) >= 0.2 / 100:
         text.append('柱幅方向のせん断補強筋比　：' + _num2str(aw[0] / (D * pitch) * 100, '%15.2f')
@@ -3284,7 +3726,7 @@ def SA_RC4TAPERcolumnratioHMD_text(Form_ymin, Form_y, Form_z, ele_length,
         _warn('せん断補強筋比不足（0.2％未満）　pw='
               + _num2str(np.min(aw / (np.array([D, b]) * pitch)) * 100, '%15.2f')
               + '%→HOOPピッチ' + _num2str(pitch, '%15.0f')
-              + 'mm，　HOOP径：D' + _num2str(di_support, '%15.0f')
+              + 'mm，　HOOP径：' + _support_name(di_support, SD_support)
               + '，　柱幅b：' + _num2str(b, '%15.0f')
               + 'mm，　柱せいD：' + _num2str(D, '%15.0f') + 'mm')
         text.append('柱幅方向のせん断補強筋比　：' + _num2str(aw[0] / (D * pitch) * 100, '%15.2f')
@@ -3362,7 +3804,9 @@ def rcw_input_row(sec_no, sections, mode, sd, di, bar_interval, di2,
     """RCW_input.m の RCWcolumns 1行を作る (ダイアログ→引数化).
 
     mode=1: 鉄筋径とピッチを指定して配筋 (端部補強筋は縦筋の一段太径4本相当を
-            自動配置。nh = 縦筋を配置する長さ dw から算定)
+            自動配置。nh = 縦筋を配置する長さ dw から算定。dw は壁長から
+            端部補強筋のピッチ 2 つ分を引いた長さ。原典は壁厚も引いていた
+            (RCW_COUNT、旧計算の指定 _nm_legacy で原典どおり))
     mode=2: 端部の曲げ補強筋を指定 (num_rebar=片側本数)
     sd: 2=ダブル配筋 / 1=シングル配筋
     di/bar_interval: 縦筋径・ピッチ, di2/bar_interval2: 横筋径・ピッチ
@@ -3378,9 +3822,15 @@ def rcw_input_row(sec_no, sections, mode, sd, di, bar_interval, di2,
         sec_idx = find_index(sections[:, 0], sec_no)
         if sec_idx == -1:
             raise ValueError('RCW_input: 断面番号%sがsectionsにありません' % sec_no)
-        # 縦筋を配置する長さ dw = D-t-sp_pitch*2 (241107 鉄筋本数:(D-t-sp_pix2)/@200-1+4)
-        dw = (sections[sec_idx, 2] * 1000 - sections[sec_idx, 1] * 1000
-              - sp_pitch * 2)
+        # 縦筋を配置する長さ dw。原典は D-t-sp_pitch*2 (241107 鉄筋本数:
+        # (D-t-sp_pix2)/@200-1+4) で壁長から壁厚を引いていたので、壁厚に比べて
+        # 壁長が短い壁 (壁長 < 壁厚 + 2*sp_pitch + 2*ピッチ) は縦筋ピッチに
+        # よらず nh=4 になっていた。壁厚を引かず D-sp_pitch*2 をピッチで割る
+        # (ユーザー指示による原典からの変更 2026-12-08: RCW_COUNT)。
+        # 2026年12月までの計算 (_nm_legacy) では原典どおり壁厚を引く
+        dw = sections[sec_idx, 2] * 1000 - sp_pitch * 2
+        if _nm_legacy():
+            dw -= sections[sec_idx, 1] * 1000
         if dw < bar_interval:
             nh = 4
         else:
@@ -3408,11 +3858,20 @@ def RC_ratio_analysis(sectionsize, ele_length, stress, timecase, Fc, ele_no,
                       wall_r, node, element, load_direction, load_no,
                       ij_select, ij_reverse, LOAD_CASE_NAME, w_l, L_43, RCQ,
                       buck_length, pick_section_name, walldesign_index,
-                      method_rcw, wall_r_elem=None):
+                      method_rcw, wall_r_elem=None, imj_rows=None):
     """RC_ratio_analysis.m の逐語移植 (NKD物件で通る経路のみ).
 
+    imj_rows: テーパー断面グループの梁 (テーパー中実角12000) で、検定点
+      (i端・中央・j端) ごとに使う配筋行 (0始まり3個)。指定したときは主筋・
+      あばら筋とも ij_select / ij_reverse の代わりにこの行を使う
+      (ユーザー承認による原典からの変更 2026-12-08: RCBEAM_TAPER_ZONE)。
+      None (既定) なら従来どおり。テーパー中実角の梁以外では使わない。
+
     移植済み経路:
-      - RC梁 (中実角断面, sectionsize末尾-1==2000)
+      - RC梁 (中実角断面, sectionsize末尾-1==2000。あばら筋のピッチ・本数は
+        検定点ごとに i端・中央・j端 の入力から選ぶ。原典は常に i端の値
+        だったがユーザー承認により変更 2026-12-08: RCBEAM_STRP_IMJ。
+        TAPERED梁も同じ)
       - RC柱 (中実角断面2000, *REBAR-COLUMN/UI柱入力。主筋は等間隔配筋
         SA_RC4_HMD。原典は section_no==4444||5555 恒真バグで常によせ筋版
         だったがユーザー承認により修正 2026-07-11: RC4_YOSE_FIX)
@@ -3496,7 +3955,10 @@ def RC_ratio_analysis(sectionsize, ele_length, stress, timecase, Fc, ele_no,
                     SD = 345
                 else:
                     SD = 295
-            HOOP = np.concatenate([rcb2[0, 14:17], [SD, beam_cover]])
+            # ユーザー承認による原典からの変更 2026-12-08 (RCBEAM_STRP_IMJ):
+            # 原典は HOOP = [RCbeams{beam_judge,2}(1,15:17) SD beam_cover] で
+            # 常に1行目(i端)。検定点ごとに主筋と同じ規則で行を選ぶ (3x5)
+            HOOP = _rcbeam_strp(rcb2, ij_select, ij_reverse, SD, beam_cover)
             # 上主筋の設定
             if rcb2[0, 4] > 28:
                 SD = 390
@@ -3646,7 +4108,11 @@ def RC_ratio_analysis(sectionsize, ele_length, stress, timecase, Fc, ele_no,
                     SD = 345
                 else:
                     SD = 295
-            HOOP = np.concatenate([rcb2[0, 14:17], [SD, beam_cover]])
+            # ユーザー承認による原典からの変更 2026-12-08 (RCBEAM_STRP_IMJ):
+            # 原典は HOOP = [RCbeams{beam_judge,2}(1,15:17) SD beam_cover] で
+            # 常に1行目(i端)。検定点ごとに主筋と同じ規則で行を選ぶ (3x5)
+            HOOP = _rcbeam_strp(rcb2, ij_select, ij_reverse, SD, beam_cover,
+                                rows=imj_rows)
             # 上主筋の設定
             if rcb2[0, 4] > 28:
                 SD = 390
@@ -3661,7 +4127,24 @@ def RC_ratio_analysis(sectionsize, ele_length, stress, timecase, Fc, ele_no,
                 return np.vstack([rcb2[r - 1, cols[0] - 1:cols[1]] for r in rows])
 
             # steelbar_u:段数(up)，一段目本数(up)，二段目本数(up)，径D(up)，SD
-            if ij_select == 0:
+            if imj_rows is not None:
+                # ユーザー承認による原典からの変更 2026-12-08 (RCBEAM_TAPER_ZONE):
+                # テーパー断面グループの梁は、グループ全長の L/4 ゾーンで
+                # 検定点ごとに配筋行を選ぶ (ij_select / ij_reverse は使わない)
+                steelbar_u = np.hstack(
+                    [_rows([r + 1 for r in imj_rows], (1, 7)), SD3])
+                # 注記は配筋が行ごとに違うときだけ (あばら筋の未入力行は
+                # _rcbeam_strp が i端の値で読み替えるので違いに数えない)
+                _strp_in = [r for r in (1, 2)
+                            if rcb2[r, 15] > 0 and rcb2[r, 16] > 0]
+                if (np.any(rcb2[:, 0:14] != rcb2[0, 0:14])
+                        or np.any(rcb2[_strp_in, 15:17] != rcb2[0, 15:17])):
+                    RCBEAM_TAPER_ZONE['hit'] = True
+                    _warn('注記: テーパー断面グループの梁のため、配筋の i端・中央・'
+                          'j端 をグループ全長の 0〜1/4・1/4〜3/4・3/4〜1 の位置で'
+                          '切り替えて検定しています (ユーザー承認による原典(MATLAB)'
+                          'からの変更 2026-12-08)')
+            elif ij_select == 0:
                 steelbar_u = np.hstack([rcb2[:, 0:7], SD3])
             else:
                 if ij_reverse == 1:
@@ -3708,7 +4191,11 @@ def RC_ratio_analysis(sectionsize, ele_length, stress, timecase, Fc, ele_no,
                 SD = 295
             SD3 = np.array([[SD], [SD], [SD]], dtype=float)
             # steelbar_d:段数(down)，一段目本数(down)，二段目本数(down)，径D(down)，SD
-            if ij_select == 0:
+            if imj_rows is not None:
+                # (RCBEAM_TAPER_ZONE: 上主筋と同じ行)
+                steelbar_d = np.hstack(
+                    [_rows([r + 1 for r in imj_rows], (8, 14)), SD3])
+            elif ij_select == 0:
                 steelbar_d = np.hstack([rcb2[:, 7:14], SD3])
             else:
                 if ij_reverse == 1:
@@ -4261,7 +4748,9 @@ def RC_ratio_analysis(sectionsize, ele_length, stress, timecase, Fc, ele_no,
                         e[ie] = abs(stress[ie, 3]) / stress[ie, 0] * 1000
                     M, maxN = SA_RW4_HMD(stress[ie, 0], Form_y, steelbar_y,
                                          HOOP, Fc, timecase,
-                                         v_di_alt=v_di_alt)
+                                         v_di_alt=v_di_alt,
+                                         by_rows=_rcw_rows_by(
+                                             RCWcolumns[wj, 4], sectionsize[0]))
                     if e[ie] == 0:
                         if stress[ie, 0] > 0:  # 圧縮
                             ratio_output[ie, 0] = abs(stress[ie, 0]) * 10 ** 3 / abs(maxN[0])
@@ -4286,7 +4775,8 @@ def RC_ratio_analysis(sectionsize, ele_length, stress, timecase, Fc, ele_no,
                         e[ie] = 10 ** 6
                     else:
                         e[ie] = abs(stress[ie, 4]) / stress[ie, 0] * 1000
-                    A_HOOP = np.concatenate([HOOP[0:5], [sectionsize[0] / 2]])
+                    A_HOOP = _rcw_end_hoop(HOOP, sectionsize[0],
+                                           RCWcolumns[wj, 3])
                     M, maxN = SA_RW4_HMD(stress[ie, 0], Form_z, steelbar_z,
                                          A_HOOP, Fc, timecase,
                                          v_di_alt=v_di_alt)
@@ -4313,7 +4803,8 @@ def RC_ratio_analysis(sectionsize, ele_length, stress, timecase, Fc, ele_no,
                 rq, ALW_Q, Qs1 = SA_RW4Qratio(Form_Q, ele_length, steelbar_y,
                                               HOOP, Fc, stress, timecase, QL,
                                               qup_wall, RCQ,
-                                              h_di_alt=h_di_alt)
+                                              h_di_alt=h_di_alt,
+                                              n_rows=RCWcolumns[wj, 4])
                 ratio_output[:, 2:4] = np.atleast_2d(rq)
                 ratio_output[:, 2:4] = ratio_output[:, 2:4] / reduction
                 ratio_output[1, :] = 0
@@ -4360,7 +4851,9 @@ def RC_ratio_analysis(sectionsize, ele_length, stress, timecase, Fc, ele_no,
                         e[ie] = abs(stress[ie, 3]) / stress[ie, 0] * 1000
                     M, maxN = SA_RW4_HMD(stress[ie, 0], Form_y, steelbar_y,
                                          HOOP, Fc, timecase,
-                                         v_di_alt=v_di_alt)
+                                         v_di_alt=v_di_alt,
+                                         by_rows=_rcw_rows_by(
+                                             RCWcolumns[wj, 4], sectionsize[0]))
                     if e[ie] == 0:
                         if stress[ie, 0] > 0:  # 圧縮
                             ratio_output[ie, 0] = abs(stress[ie, 0]) * 10 ** 3 / abs(maxN[0])
@@ -4433,7 +4926,8 @@ def RC_ratio_analysis(sectionsize, ele_length, stress, timecase, Fc, ele_no,
                         e[ie] = 10 ** 6
                     else:
                         e[ie] = abs(stress[ie, 4]) / stress[ie, 0] * 1000
-                    A_HOOP = np.concatenate([HOOP[0:5], [sectionsize[0] / 2]])
+                    A_HOOP = _rcw_end_hoop(HOOP, sectionsize[0],
+                                           RCWcolumns[wj, 3], steelbar_z[6])
                     M, maxN = SA_RW4_HMD(stress[ie, 0], Form_z, steelbar_z,
                                          A_HOOP, Fc, timecase,
                                          v_di_alt=v_di_alt)
@@ -4457,7 +4951,8 @@ def RC_ratio_analysis(sectionsize, ele_length, stress, timecase, Fc, ele_no,
                 rq, ALW_Q, Qs1 = SA_RW4Qratio(Form_Q, ele_length, steelbar_y,
                                               HOOP, Fc, stress, timecase, QL,
                                               qup_wall, RCQ,
-                                              h_di_alt=h_di_alt)
+                                              h_di_alt=h_di_alt,
+                                              n_rows=RCWcolumns[wj, 4])
                 ratio_output[:, 2:4] = np.atleast_2d(rq)
                 ratio_output[:, 2:4] = ratio_output[:, 2:4] / reduction
                 ratio_output[1, :] = 0

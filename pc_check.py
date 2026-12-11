@@ -45,7 +45,16 @@ import numpy as np
 from .util import find_index, excelround
 from .s_check import _num2str
 from .rc_check import (Area_steelbar, outf_steelbar_JIS, ALST_RC_AIJ,
-                       ALST_steelbar_KJ, E_RC_AIJ)
+                       ALST_steelbar_KJ, E_RC_AIJ, _WARN_CTX,
+                       _rcbeam_strp, _strp_points)
+# ユーザー承認による原典(MATLAB)からの変更 2026-12-08 (rc_check.RCBEAM_STRP_IMJ):
+# PC梁のあばら筋(ピッチ・本数)も RC梁と同じ規則で、検定点(i端・中央・j端)
+# ごとに配筋データの i端・中央・j端 の行から選ぶ (原典は PC_ratio_analysis.m
+# 45行・217行 HOOP = [RCbeams{beam_judge,2}(1,11:13) SD beam_cover] で
+# 常に1行目)。行の選び方・切替要素の扱いは rc_check._rcbeam_strp_rows を参照。
+# NOTE: PC梁の主筋は原典どおり、切替要素 (ij_select = 1.5 / 2.5) では3点とも
+# 「本数の多い方」の行 (RC・RM梁は両端の点が端の行と中央の行)。あばら筋は
+# RC梁と同じ規則にそろえたので、切替要素では主筋と行が一致しない点がある。
 
 
 # ===========================================================================
@@ -100,7 +109,6 @@ def sub_PC3_4beam_ALWM(Form, steelbar_u, steelbar_d, HOOP, Fc, timecase, L43,
     Form = np.asarray(Form, dtype=float).ravel()
     steelbar_u = np.asarray(steelbar_u, dtype=float)
     steelbar_d = np.asarray(steelbar_d, dtype=float)
-    HOOP = np.asarray(HOOP, dtype=float).ravel()
     Fc = np.asarray(Fc, dtype=float).ravel()
     slab_t = np.asarray(slab_t, dtype=float).ravel()
     pc_stress = np.asarray(pc_stress, dtype=float)
@@ -145,7 +153,9 @@ def sub_PC3_4beam_ALWM(Form, steelbar_u, steelbar_d, HOOP, Fc, timecase, L43,
     # 配筋情報の入力されたmatファイル呼び出し
     # load bar_table.mat → rc_check側ヘルパーで代替
     # 帯筋情報を読み込み
-    di_support = HOOP[0]; pitch = HOOP[1]; SD_support = HOOP[3]; cover_depth = HOOP[4]
+    # (ユーザー承認による原典からの変更 2026-12-08: ピッチ・本数は検定点ごと。
+    #  HOOP は1行(原典の書式)でも検定点ごとの3行でも受ける)
+    di_support, pitch3, nstrp3, SD_support, cover_depth = _strp_points(HOOP)
 
     # 上端筋，下端筋の鉄筋本数や径，材種など
     num = np.zeros((2, 3))
@@ -275,25 +285,33 @@ def sub_PC3_4beam_ALWM(Form, steelbar_u, steelbar_d, HOOP, Fc, timecase, L43,
 
     # その３：HOOP間隔の規定
     # NOTE: 原典183-184行 max(D/2,250)/max(D/2,450) (テキスト版SA_PC3beamratio_textはmin)
-    if di_support == 10 and pitch <= max(D / 2, 250):
-        pass
-    elif di_support > 10 and pitch <= max(D / 2, 450):
-        pass
-    else:
-        print('STRP筋間隔NG→STRPピッチ' + _num2str(pitch, '%15.0f') + 'mm，　STRP径：D'
-              + _num2str(di_support, '%15.0f') + '，　梁せい：' + _num2str(D, '%15.0f') + 'mm')
-        # stop
+    # (ユーザー承認による原典からの変更 2026-12-08: その３・その４は検定点ごとの
+    #  あばら筋で確かめる。同じピッチ・本数の点は1回だけ = 3点とも同じなら
+    #  原典と同じ1回)
+    _strp_seen = []
+    for pitch, nstrp in zip(pitch3, nstrp3):
+        if (pitch, nstrp) in _strp_seen:
+            continue
+        _strp_seen.append((pitch, nstrp))
+        if di_support == 10 and pitch <= max(D / 2, 250):
+            pass
+        elif di_support > 10 and pitch <= max(D / 2, 450):
+            pass
+        else:
+            print('STRP筋間隔NG→STRPピッチ' + _num2str(pitch, '%15.0f') + 'mm，　STRP径：D'
+                  + _num2str(di_support, '%15.0f') + '，　梁せい：' + _num2str(D, '%15.0f') + 'mm')
+            # stop
 
-    # その４：せん断補強筋比の規定
-    aw = Area_steelbar(di_support, HOOP[2])
+        # その４：せん断補強筋比の規定
+        aw = Area_steelbar(di_support, nstrp)
 
-    if aw / (b * pitch) >= 0.2 / 100:
-        pass
-    else:
-        print('せん断補強筋比不足（0.2％未満）　pw=' + _num2str(aw / (b * pitch) * 100, '%15.2f')
-              + '%→STRPピッチ' + _num2str(pitch, '%15.0f') + 'mm，　STRP径：D'
-              + _num2str(di_support, '%15.0f') + '，　梁幅b：' + _num2str(b, '%15.0f') + 'mm')
-        # stop
+        if aw / (b * pitch) >= 0.2 / 100:
+            pass
+        else:
+            print('せん断補強筋比不足（0.2％未満）　pw=' + _num2str(aw / (b * pitch) * 100, '%15.2f')
+                  + '%→STRPピッチ' + _num2str(pitch, '%15.0f') + 'mm，　STRP径：D'
+                  + _num2str(di_support, '%15.0f') + '，　梁幅b：' + _num2str(b, '%15.0f') + 'mm')
+            # stop
 
     # その５：鉄筋かぶりあつ
     if cover_depth >= 40:
@@ -573,11 +591,14 @@ def SA_PCbeamQratio(Form, L, steelbar_u, steelbar_d, HOOP, Fc, stress,
       短期(timecase>=10): ratio_Q列1=短期せん断(割増qup_beam)、列2=0
     QLは主関数から渡される3x5行列 [N,Fy,Fz,My,Mz] をそのまま使用
     (QL(:,3)=Fz参照。RC版のQL2列書式とは異なる)。
+
+    ユーザー承認による原典からの変更 2026-12-08 (rc_check.RCBEAM_STRP_IMJ):
+    HOOP は検定点ごとの 3x5 (行 = i端/中央/j端) でも受け、許容せん断力を
+    その点のピッチ・本数で算定する。1行 (5要素) なら原典どおり3点とも同じ。
     """
     Form = np.asarray(Form, dtype=float).ravel()
     steelbar_u = np.asarray(steelbar_u, dtype=float)
     steelbar_d = np.asarray(steelbar_d, dtype=float)
-    HOOP = np.asarray(HOOP, dtype=float).ravel()
     Fc = np.asarray(Fc, dtype=float).ravel()
     stress = np.asarray(stress, dtype=float)
     QL = np.asarray(QL, dtype=float)
@@ -604,9 +625,10 @@ def SA_PCbeamQratio(Form, L, steelbar_u, steelbar_d, HOOP, Fc, stress,
 
     # 帯筋情報を読み込み
     # load bar_table.mat → rc_check側ヘルパーで代替
-    di_support = HOOP[0]; pitch = HOOP[1]; SD_support = HOOP[3]; cover_depth = HOOP[4]
+    # (2026-12-08: pitch・aw は検定点 i端/中央/j端 ごとの長さ3)
+    di_support, pitch, nstrp3, SD_support, cover_depth = _strp_points(HOOP)
     wft = ALST_steelbar_KJ([di_support, SD_support])
-    aw = Area_steelbar(di_support, HOOP[2])
+    aw = np.array([Area_steelbar(di_support, n_) for n_ in nstrp3])
 
     # 上端筋，下端筋の鉄筋本数や径，材種など
     num = np.zeros((2, 3))
@@ -696,7 +718,7 @@ def SA_PCbeamQratio(Form, L, steelbar_u, steelbar_d, HOOP, Fc, stress,
         else:
             alph = np.maximum(1, np.minimum(2, 4.0 / (1 + (Mmax / Qmax / np.max(D - d, axis=0) * 1000))))
         j_dis = 0.875 * np.max(D - d, axis=0)
-        ALW_Q[:, 0] = b * j_dis * (alph * f_c[0, 2] + 0.5 * (min(1.2 / 100, aw / (b * pitch)) - 0.002) * wft[0, 1]) / 10 ** 3
+        ALW_Q[:, 0] = b * j_dis * (alph * f_c[0, 2] + 0.5 * (np.minimum(1.2 / 100, aw / (b * pitch)) - 0.002) * wft[0, 1]) / 10 ** 3
         ratio_Q[:, 0] = np.abs(stress[:, 2]) / ALW_Q[:, 0]
 
         # 終局の確認
@@ -708,7 +730,7 @@ def SA_PCbeamQratio(Form, L, steelbar_u, steelbar_d, HOOP, Fc, stress,
         TLX_stress2 = (stress - pc_stress) * DL_ratio * 1.2 + (stress - pc_stress) * (1 - DL_ratio) * 2.0 + pc_stress
 
         designQu = np.max(np.column_stack([TLX_stress1[:, 2], TLX_stress2[:, 2]]), axis=1)
-        ALW_Q[:, 1] = b * j_dis * (alph * f_c[1, 2] + 0.5 * (min(1.2 / 100, aw / (b * pitch)) - 0.002) * wft[1, 1]) / 10 ** 3
+        ALW_Q[:, 1] = b * j_dis * (alph * f_c[1, 2] + 0.5 * (np.minimum(1.2 / 100, aw / (b * pitch)) - 0.002) * wft[1, 1]) / 10 ** 3
         ratio_Q[:, 1] = np.abs(designQu) / ALW_Q[:, 1]
 
     if timecase >= 2:
@@ -723,7 +745,7 @@ def SA_PCbeamQratio(Form, L, steelbar_u, steelbar_d, HOOP, Fc, stress,
         else:
             alph = np.maximum(1, np.minimum(2, 4.0 / (1 + (Mmax / Qmax / np.max(D - d, axis=0) * 1000))))
         j_dis = (7.0 / 8) * np.max(D - d, axis=0)
-        ALW_Q[:, 0] = b * j_dis * (alph * f_c[1, 2] + 0.5 * (min(1.2 / 100, aw / (b * pitch)) - 0.002) * wft[1, 1]) / 10 ** 3
+        ALW_Q[:, 0] = b * j_dis * (alph * f_c[1, 2] + 0.5 * (np.minimum(1.2 / 100, aw / (b * pitch)) - 0.002) * wft[1, 1]) / 10 ** 3
         ratio_Q[:, 0] = Qs / ALW_Q[:, 0]
         ALW_Q[:, 1] = 0
 
@@ -752,7 +774,6 @@ def SA_PC3beamratio_text(Form, ele_length, steelbar_u, steelbar_d, HOOP, Fc,
     Form = np.asarray(Form, dtype=float).ravel()
     steelbar_u = np.asarray(steelbar_u, dtype=float)
     steelbar_d = np.asarray(steelbar_d, dtype=float)
-    HOOP = np.asarray(HOOP, dtype=float).ravel()
     Fc = np.asarray(Fc, dtype=float).ravel()
     stress = np.asarray(stress, dtype=float)
     slab_t = np.asarray(slab_t, dtype=float).ravel()
@@ -807,8 +828,15 @@ def SA_PC3beamratio_text(Form, ele_length, steelbar_u, steelbar_d, HOOP, Fc,
     # 配筋情報の入力されたmatファイル呼び出し
     # load bar_table.mat → rc_check側ヘルパーで代替
     # 帯筋情報を読み込み
-    di_support = HOOP[0]; pitch = HOOP[1]; SD_support = HOOP[3]; cover_depth = HOOP[4]
-    aw = Area_steelbar(di_support, HOOP[2])
+    # ユーザー承認による原典からの変更 2026-12-08 (rc_check.RCBEAM_STRP_IMJ):
+    # ピッチ・本数は検定点ごと。3点とも同じなら原典と同じ1行 (本数は書かない)。
+    # 違うときは (i端)(中央)(j端) を付けて3行で書き、本数も添える
+    di_support, pitch3, nstrp3, SD_support, cover_depth = _strp_points(HOOP)
+    if np.all(pitch3 == pitch3[0]) and np.all(nstrp3 == nstrp3[0]):
+        strp_pts = [('', pitch3[0], nstrp3[0], '')]
+    else:
+        strp_pts = [(nm, pitch3[k], nstrp3[k], _num2str(nstrp3[k]) + '-')
+                    for k, nm in enumerate(('(i端)', '(中央)', '(j端)'))]
     # 上端筋，下端筋の鉄筋本数や径，材種など
     num = np.zeros((2, 3))
     di_main = np.zeros((2, 3))
@@ -918,7 +946,8 @@ def SA_PC3beamratio_text(Form, ele_length, steelbar_u, steelbar_d, HOOP, Fc,
     text.append('(中央)主筋配筋：' + _num2str(num[1, 1]) + '(' + _num2str(steelbar_d[1, 0]) + ')-D' + _num2str(di_main[1, 1]))
     text.append('(j端)主筋配筋：' + _num2str(num[1, 2]) + '(' + _num2str(steelbar_d[2, 0]) + ')-D' + _num2str(di_main[1, 2]))
     text.append('　　')
-    text.append('帯筋：D' + _num2str(di_support) + '@' + _num2str(pitch))
+    for _pt, pitch, _nstrp, _ns in strp_pts:
+        text.append(_pt + '帯筋：' + _ns + 'D' + _num2str(di_support) + '@' + _num2str(pitch))
     text.append('　　')
     text.append('*****使用材料（鉄筋およびコンクリート）*****')
     text.append('主筋：SD' + _num2str(SD_main[0, 0]) + '　帯筋：SD' + _num2str(SD_support))
@@ -1010,26 +1039,29 @@ def SA_PC3beamratio_text(Form, ele_length, steelbar_u, steelbar_d, HOOP, Fc,
     # NOTE: 原典255-257行 min(D/2,250) (sub版183-184行はmax) → 各原典どおり
     text.append('　　')
     text.append('HOOP筋径・間隔の規定')
-    if di_support == 10 and pitch <= min(D / 2, 250):
-        text.append('HOOP筋径：D' + _num2str(di_support) + '　HOOP筋間隔：' + _num2str(pitch) + '　"OK(せいの半分かつ250mm以下)"')
-    elif di_support > 10 and pitch <= min(D / 2, 450):
-        text.append('HOOP筋径：D' + _num2str(di_support) + '　HOOP筋間隔：' + _num2str(pitch) + '　"OK(せいの半分かつ450mm以下)"')
-    else:
-        text.append('HOOP筋径：D' + _num2str(di_support) + '　HOOP筋間隔：' + _num2str(pitch) + '　"帯筋間隔NG"　梁せい：' + _num2str(D, '%15.0f') + 'mm')
-        # stop
+    for _pt, pitch, _nstrp, _ns in strp_pts:  # 2026-12-08: 検定点ごと (同じなら1回)
+        if di_support == 10 and pitch <= min(D / 2, 250):
+            text.append(_pt + 'HOOP筋径：D' + _num2str(di_support) + '　HOOP筋間隔：' + _num2str(pitch) + '　"OK(せいの半分かつ250mm以下)"')
+        elif di_support > 10 and pitch <= min(D / 2, 450):
+            text.append(_pt + 'HOOP筋径：D' + _num2str(di_support) + '　HOOP筋間隔：' + _num2str(pitch) + '　"OK(せいの半分かつ450mm以下)"')
+        else:
+            text.append(_pt + 'HOOP筋径：D' + _num2str(di_support) + '　HOOP筋間隔：' + _num2str(pitch) + '　"帯筋間隔NG"　梁せい：' + _num2str(D, '%15.0f') + 'mm')
+            # stop
 
     # その４：せん断補強筋比の規定
     text.append('　　')
     text.append('せん断補強筋比の規定(0.2％以上)')
-    text.append('HOOP筋の仕様：D' + _num2str(di_support) + '@' + _num2str(pitch))
+    for _pt, pitch, _nstrp, _ns in strp_pts:  # 2026-12-08: 検定点ごと (同じなら1回)
+        aw = Area_steelbar(di_support, _nstrp)
+        text.append(_pt + 'HOOP筋の仕様：' + _ns + 'D' + _num2str(di_support) + '@' + _num2str(pitch))
 
-    if aw / (b * pitch) >= 0.2 / 100:
-        text.append('梁せい方向のせん断補強筋比' + _num2str(aw / (b * pitch) * 100, '%15.2f') + '%＞0.2%：OK')
-    else:
-        text.append('梁せい方向のせん断補強筋比' + _num2str(aw / (b * pitch) * 100, '%15.2f') + '%＜0.2%：NG')
-        print('せん断補強筋比不足（0.2％未満）　pw=' + _num2str(aw / (b * pitch) * 100, '%15.2f')
-              + '%→STRPピッチ' + _num2str(pitch, '%15.0f') + 'mm，　STRP径：D'
-              + _num2str(di_support, '%15.0f') + '，　梁幅b：' + _num2str(b, '%15.0f') + 'mm')
+        if aw / (b * pitch) >= 0.2 / 100:
+            text.append(_pt + '梁せい方向のせん断補強筋比' + _num2str(aw / (b * pitch) * 100, '%15.2f') + '%＞0.2%：OK')
+        else:
+            text.append(_pt + '梁せい方向のせん断補強筋比' + _num2str(aw / (b * pitch) * 100, '%15.2f') + '%＜0.2%：NG')
+            print('せん断補強筋比不足（0.2％未満）　pw=' + _num2str(aw / (b * pitch) * 100, '%15.2f')
+                  + '%→STRPピッチ' + _num2str(pitch, '%15.0f') + 'mm，　STRP径：D'
+                  + _num2str(di_support, '%15.0f') + '，　梁幅b：' + _num2str(b, '%15.0f') + 'mm')
 
     # その５：鉄筋かぶりあつ
     text.append('　　')
@@ -1464,7 +1496,13 @@ def PC_ratio_analysis(sectionsize, ele_length, stress, timecase, Fc, ele_no,
                          列3=鉛直終局曲げ, 列4=鉛直終局せん断
       短期(timecase>=10): 列1=水平終局曲げ, 列2=短期せん断, 列3=列4=0
     ※qup_beam引数は原典どおり未使用 (せん断割増は2.0固定)。
+    ※あばら筋のピッチ・本数は検定点ごとに i端・中央・j端 の入力から選ぶ
+      (原典は常に i端の値。ユーザー承認により変更 2026-12-08:
+      rc_check.RCBEAM_STRP_IMJ)。
     """
+    # あばら筋の注記 (rc_check._warn) に付ける断面ラベル (RC・RMの主関数と同じ)
+    _WARN_CTX['label'] = '断面%d %s' % (int(section_no),
+                                        str(pick_section_name).strip())
     stress = np.array(np.atleast_2d(stress), dtype=float, copy=True)
     QL = np.array(np.atleast_2d(QL), dtype=float, copy=True)
     sectionsize = np.asarray(sectionsize, dtype=float).ravel()
@@ -1508,7 +1546,11 @@ def PC_ratio_analysis(sectionsize, ele_length, stress, timecase, Fc, ele_no,
                 SD = 345
             else:
                 SD = 295
-            HOOP = np.concatenate([rcb2[0, 10:13], [SD, beam_cover]])
+            # ユーザー承認による原典からの変更 2026-12-08 (RCBEAM_STRP_IMJ):
+            # 原典は HOOP = [RCbeams{beam_judge,2}(1,11:13) SD beam_cover] で
+            # 常に1行目(i端)。検定点ごとに主筋と同じ規則で行を選ぶ (3x5)
+            HOOP = _rcbeam_strp(rcb2, ij_select, ij_reverse, SD, beam_cover,
+                                col=10, kind='PC梁')
 
             # NOTE: 原典47行 上端筋SDの判定列は(1,5)=二段目径 (一段目径は(1,4))
             if rcb2[0, 4] > 18:
