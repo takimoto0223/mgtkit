@@ -3372,10 +3372,15 @@ def main(page: ft.Page):
             rows = [
                 ft.Container(opacity=0.45, height=_stack_height(lines),
                              content=ft.Column(lines, spacing=_LINE_GAP)),
+                # 案内文は見る人で分ける (提出者には自分の番だと分かるように)
                 _line(_H_NOTE, ft.Text(
-                    '最新版と衝突したため、提出者による統合待ちです。'
-                    '統合されると承認・却下はリセットされ、'
-                    '改めて確認をお願いします。',
+                    ('あなたの提出が最新版と衝突しました。'
+                     '「最新版と統合」で統合するか、取り下げてください。'
+                     '統合すると承認・却下はリセットされます。')
+                    if pr['author'] == me else
+                    ('最新版と衝突したため、提出者による統合待ちです。'
+                     '統合されると承認・却下はリセットされ、'
+                     '改めて確認をお願いします。'),
                     size=13, weight=ft.FontWeight.BOLD, color='#b45309',
                     max_lines=2, overflow=ft.TextOverflow.ELLIPSIS)),
                 _line(_H_BTNS, ft.Row(buttons, spacing=8)),
