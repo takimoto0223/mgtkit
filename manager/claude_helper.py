@@ -24,9 +24,12 @@ _MAX_DIFF_CHARS = 30000
 class ClaudeError(Exception):
     """Claude API 呼び出しの失敗。str() はそのまま画面に出す日本語."""
 
-    def __init__(self, message, detail='', needs_key=False):
+    def __init__(self, message, detail='', needs_key=False,
+                 too_large=False):
         super().__init__(message)
         self.detail = detail
+        # 量が多すぎて自動では無理な失敗か (押し直しても同じ結果になる)
+        self.too_large = too_large
         # キーの登録し直しで直る失敗か (画面に「登録し直す」ボタンを出す)
         self.needs_key = needs_key
 
@@ -48,15 +51,21 @@ _STATUS_HINTS = {
 }
 
 
-def _status_error(status_code):
-    """APIStatusError を利用者向けの ClaudeError に翻訳する."""
+def _status_error(status_code, again='提出し直して'):
+    """APIStatusError を利用者向けの ClaudeError に翻訳する.
+
+    again: やり直しの言い方 (提出なら「提出し直して」、統合なら
+    「統合し直して」)。
+    """
     hint = _STATUS_HINTS.get(status_code)
+    if hint:
+        hint = hint.replace('提出し直して', again)
     if hint and status_code == 404:
         hint = hint % _model()
     if hint is None:
         if status_code and status_code >= 500:
             hint = ('Claude 側で一時的な不具合が起きています。'
-                    '少し待ってから提出し直してください。')
+                    '少し待ってから%sください。' % again)
         else:
             hint = ('Claude の呼び出しが拒否されました。'
                     '管理者に連絡してください。')
@@ -282,7 +291,8 @@ def generate_failure_summary(failure_log):
 def generate_conflict_explanation(conflict_files):
     """衝突箇所を「機能レベルの説明」に翻訳する.
 
-    conflict_files: {path: 衝突マーカー付きの内容}
+    conflict_files: {path: 衝突マーカー付きの内容}。大きいファイルは
+    全文でなく塊の抜粋 (mergehunks.explain_excerpt) を渡す。
     """
     parts = []
     total = 0
@@ -295,8 +305,9 @@ def generate_conflict_explanation(conflict_files):
     return _generate(
         'あなたは構造設計ツール mgtkit のリポジトリ管理を手伝っています。\n'
         '提出された変更と最新版の間で、同じ箇所への変更の衝突が起きました。\n'
-        '以下の衝突マーカー付きファイル (<<<<<<< が提出者の変更、>>>>>>> が'
-        '最新版の変更) を読み、Git を知らない構造設計者向けに「どのファイルの'
+        '以下の衝突マーカー付きの箇所 (<<<<<<< の下が提出者の変更、'
+        '||||||| の下が分かれる前の元の版、======= の下が最新版の変更) を'
+        '読み、Git を知らない構造設計者向けに「どのファイルの'
         'どの機能同士がぶつかっているか」を日本語で平易に説明してください。\n'
         '例:「main.py で、あなたの機能a(CSV出力)と、最新版の機能b(ログ強化)が'
         '同じ関数を変更しています」。説明のみ出力。\n\n%s'
@@ -305,74 +316,128 @@ def generate_conflict_explanation(conflict_files):
         '、'.join(conflict_files)
 
 
-def generate_merge(conflict_files, policy_instruction):
-    """選択された方針に従い、衝突ファイルの統合結果を生成する.
+MERGE_MAX_TOKENS = 48000
 
-    戻り値: dict(summary, files=[{path, content}]) または None。
+
+def generate_merge(hunks, policy_instruction):
+    """衝突の塊ごとに、選択された方針で統合した文を作る.
+
+    hunks: mergehunks.build() の hunks (塊と前後の数行・所属の見出し)。
+    戻り値: dict(summary, hunks=[{id, resolved}])。
+    失敗は ClaudeError (str() が画面に出す日本語) で知らせる。以前は None
+    を返し、呼び出し側が「API キーとネットワークを確認」と原因と違う案内を
+    出していた (提出 #218, 2026-12)。
+
+    ファイル全文を書き直させないのは、大きいファイルで出力が上限
+    (MERGE_MAX_TOKENS) に必ず当たるため (docs/decisions.md 2026-12)。
     """
     import json as _json
-    client = _client()
-    if client is None:
-        return None
+    client = _client(strict=True)
     parts = []
-    for path, text in conflict_files.items():
-        parts.append('# %s\n```\n%s\n```' % (path, text))
+    for h in hunks:
+        scope = ' > '.join(h['scope']) or '(ファイルの最上位)'
+        sec = ['## 塊 %s (%s の %d 行目付近 / 所属: %s)'
+               % (h['id'], h['path'], h['line'], scope),
+               '### 直前の行 (変えない)', '```', h['before'] + '```',
+               '### 提出者の版 (HEAD)', '```', h['ours'] + '```']
+        if h.get('base') is not None:
+            sec += ['### 元の版 (両者の分かれる前)', '```',
+                    h['base'] + '```']
+        sec += ['### 最新版 (origin/main)', '```', h['theirs'] + '```',
+                '### 直後の行 (変えない)', '```', h['after'] + '```']
+        parts.append('\n'.join(sec))
     schema = {
         'type': 'object',
         'properties': {
             'summary': {'type': 'string',
-                        'description': '統合内容の説明 (日本語)'},
-            'files': {
+                        'description': '統合内容の説明 (日本語、数行)'},
+            'hunks': {
                 'type': 'array',
                 'items': {
                     'type': 'object',
                     'properties': {
-                        'path': {'type': 'string'},
-                        'content': {'type': 'string',
-                                    'description': '統合後のファイル全文 '
-                                                   '(衝突マーカーなし)'},
+                        'id': {'type': 'string'},
+                        'resolved': {
+                            'type': 'string',
+                            'description': 'この塊を置き換える統合後の行 '
+                                           '(直前・直後の行は含めない。'
+                                           '衝突の印は含めない)'},
                     },
-                    'required': ['path', 'content'],
+                    'required': ['id', 'resolved'],
                     'additionalProperties': False,
                 },
             },
         },
-        'required': ['summary', 'files'],
+        'required': ['summary', 'hunks'],
         'additionalProperties': False,
     }
     prompt = (
         'あなたは構造設計ツール mgtkit のコード統合を行います。\n'
-        '以下の衝突マーカー付きファイル (<<<<<<< HEAD 側が提出者の変更、'
-        '>>>>>>> 側が最新版の変更) を、次の方針で統合してください。\n\n'
+        '提出者の変更と最新版の変更が同じ箇所でぶつかりました。以下の'
+        '「塊」それぞれについて、提出者の版と最新版を次の方針で統合した'
+        '行を返してください。\n\n'
         '方針: %s\n\n'
-        'ルール: 衝突マーカーを残さない / 方針にない変更を加えない / '
-        '両方の機能を残す場合は矛盾なく共存させる。\n\n%s'
+        'ルール:\n'
+        '- すべての塊について、id をそのまま写して 1 つずつ返す\n'
+        '- resolved は塊の部分だけを置き換える行。直前・直後の行は'
+        'ファイルにそのまま残るので、含めない・重複させない\n'
+        '- 字下げは前後の行に合わせる。衝突の印 (<<<<<<< ||||||| '
+        '======= >>>>>>>) を残さない\n'
+        '- 方針にない変更を加えない。両方の機能を残す場合は矛盾なく'
+        '共存させる\n'
+        '- 同じ関数・同じファイルの別の塊どうしは互いに関係しうる。'
+        '所属の見出しが同じ塊は、変数名・引数・戻り値が食い違わない'
+        'よう、そろえて解決する\n'
+        '- 元の版がある塊は、元の版から各側が何を変えたかを見て、'
+        '両方の変更を取り込む\n\n%s'
         % (policy_instruction, '\n\n'.join(parts)))
     try:
         import anthropic
         with client.messages.stream(
             model=_model(),
-            max_tokens=48000,
+            max_tokens=MERGE_MAX_TOKENS,
             output_config={'format': {'type': 'json_schema',
                                       'schema': schema}},
             messages=[{'role': 'user', 'content': prompt}],
         ) as stream:
             response = stream.get_final_message()
         _record_usage(response)
-        if response.stop_reason == 'refusal':
-            return None
-        text = next((b.text for b in response.content if b.type == 'text'),
-                    None)
-        return _json.loads(text) if text else None
+    except ClaudeError:
+        raise
     except anthropic.APIConnectionError:
         log.warning('Claude API に接続できませんでした')
-        return None
+        raise ClaudeError('Claude に接続できませんでした。ネットワーク接続を'
+                          '確認してから、もう一度「統合を実行」を押して'
+                          'ください。', 'APIConnectionError')
     except anthropic.APIStatusError as e:
         log.warning('Claude API エラー: %s', e.status_code)
-        return None
-    except Exception:
+        raise _status_error(e.status_code, again='統合し直して')
+    except Exception as e:
         log.exception('統合生成で予期しないエラー')
-        return None
+        raise ClaudeError('Claude の呼び出しで予期しないエラーが起きました。',
+                          '%s: %s' % (type(e).__name__, e))
+    if response.stop_reason == 'refusal':
+        raise ClaudeError('Claude が統合を辞退しました。「自分の機能を優先」か'
+                          '「最新版を優先」を選んでください。',
+                          'stop_reason=refusal')
+    if response.stop_reason == 'max_tokens':
+        # 尻切れの JSON は読めない。読もうとして例外にし、原因と違う
+        # 案内を出していたのが #218 の失敗
+        log.warning('統合の出力が長さの上限 (%d) で切れました',
+                    MERGE_MAX_TOKENS)
+        raise ClaudeError('最新版と重なる変更が大きく、「両方の機能を残す」の'
+                          '組み合わせが最後まで終わりませんでした。',
+                          'stop_reason=max_tokens',
+                          too_large=True)
+    text = next((b.text for b in response.content if b.type == 'text'),
+                None)
+    try:
+        data = _json.loads(text or '')
+    except ValueError:
+        log.warning('統合結果を JSON として読めませんでした')
+        raise ClaudeError('Claude の統合結果を読み取れませんでした。',
+                          'stop_reason=%s' % response.stop_reason)
+    return data
 
 
 def generate_pr_body(diff_summary, diff_text, base_version, notes='',
