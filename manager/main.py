@@ -3038,6 +3038,45 @@ def main(page: ft.Page):
             run_bg(work)
         return handler
 
+    def _show_merge_result(pr_number, ok, msg):
+        """統合の結果をダイアログで知らせる (閉じるまで消えない).
+
+        以前は状態行に 1 行出すだけで、直後の一覧の取り直しで
+        「最新の状態です」に上書きされ、失敗が見えなかった
+        (提出 #218 で「何も起こらなかった」と見えた。2026-12)。
+        """
+        def close(_=None):
+            page.pop_dialog()
+            page.update()
+        if ok:
+            icon = ft.Icon(ft.Icons.CHECK_CIRCLE_OUTLINE, color='#15803d',
+                           size=22)
+            title = '#%d に最新版を取り込みました' % pr_number
+            items = [ft.Text(msg, size=13.5, color='#374151',
+                             selectable=True),
+                     ft.Text('内容が変わったので、承認・却下はリセット'
+                             'され、改めて確認をお願いする状態に戻り'
+                             'ました。', size=12.5, color='#4b5563')]
+        else:
+            icon = ft.Icon(ft.Icons.WARNING_AMBER_ROUNDED, color=AMBER,
+                           size=22)
+            title = '#%d に最新版を取り込めませんでした' % pr_number
+            items = [ft.Text(msg, size=13.5, color='#374151',
+                             selectable=True),
+                     ft.Text('提出の内容は変わっていません (統合の前の'
+                             'ままです)。', size=12.5, color='#4b5563')]
+        t5_status.value = title
+        try:
+            page.show_dialog(ft.AlertDialog(
+                modal=True,
+                title=ft.Row([icon, ft.Text(title)], spacing=8),
+                content=ft.Column(items, tight=True, width=480, spacing=8),
+                actions=[ft.FilledButton('閉じる', bgcolor=NAVY,
+                                         color='#ffffff', on_click=close)]))
+        except Exception:
+            log.exception('統合の結果のダイアログを表示できませんでした')
+        page.update()
+
     def on_resolve_conflict(pr):
         def handler(_):
             # 押した瞬間に反応 (調査中の二度押しを防ぐ。ダイアログ表示
@@ -3096,6 +3135,8 @@ def main(page: ft.Page):
                     _t5_progress('最新版との統合を進めています...')
 
                     def run_resolve():
+                        # 結果はダイアログで出す。一覧の取り直しが状態行を
+                        # 上書きするので、状態行だけだと結果が消える
                         try:
                             summary = conflicts.resolve(
                                 analysis, policy.value, config,
@@ -3106,24 +3147,51 @@ def main(page: ft.Page):
                                                           config)
                             except Exception:
                                 log.exception('review reset failed')
-                            t5_status.value = ('統合しました: %s '
-                                               '(承認・却下はリセットされ、'
-                                               '改めて確認をお願いする状態に'
-                                               '戻りました)' % summary)
+                            result = (True, summary)
                         except (conflicts.ConflictError, GitError,
                                 ghcli.GhError) as e:
-                            t5_status.value = str(e)
+                            log.warning('統合できませんでした: %s', e)
+                            result = (False, str(e) or '統合できません'
+                                                       'でした。')
+                        except Exception as e:
+                            # 想定外の失敗でも「何も起こらない」にしない
+                            log.exception('conflict resolve failed')
+                            result = (False, '統合の途中で予期しないエラーが'
+                                             '起きました (%s)。管理者に'
+                                             '連絡してください。'
+                                      % type(e).__name__)
                         finally:
                             _review_guard.end(pr['number'])
-                        page.update()
                         on_refresh_reviews(None)
+                        _show_merge_result(pr['number'], *result)
                     run_bg(run_resolve)
 
                 ex_btn = ft.FilledButton('統合を実行', on_click=execute,
                                          bgcolor=NAVY, color='#ffffff')
                 body = [ft.Text(analysis['explanation'], size=13)]
+                blocked = analysis.get('both_blocked')
+                if blocked:
+                    # 押しても途中で切れて料金だけかかるものは、押す前に
+                    # 止める。方針は人に選び直してもらう (勝手に片側を
+                    # 選んでおくと、そのまま押されて片方の変更が消える)
+                    policy.content.controls[0].disabled = True
+                    policy.content.controls[0].label = (
+                        '両方の機能を残す (この提出では使えません)')
+                    policy.value = None
+                    ex_btn.disabled = True
+
+                    def on_pick(_):
+                        ex_btn.disabled = not policy.value
+                        page.update()
+                    policy.on_change = on_pick
                 if not analysis['merged_clean']:
                     body.append(policy)
+                    if blocked:
+                        body.append(ft.Container(
+                            ft.Text(blocked + conflicts.TOO_LARGE_GUIDE,
+                                    size=12.5, color=AMBER),
+                            padding=ft.Padding(10, 8, 10, 8),
+                            border_radius=6, bgcolor='#fffbeb'))
                 t5_status.value = ''
                 page.show_dialog(ft.AlertDialog(
                     modal=True,

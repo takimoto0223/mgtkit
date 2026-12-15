@@ -16,7 +16,7 @@ import os
 import subprocess
 import sys
 
-from . import claude_helper, ghcli, paths
+from . import claude_helper, ghcli, mergehunks, paths
 from .autofix import _PROTECTED_PREFIXES
 from .gitcli import (GitError, ensure_work_repo,
                      reset_work_tree, run_git)
@@ -29,6 +29,13 @@ POLICIES = {
     'ours': '提出者の機能を優先する (最新版側の該当部分を破棄する)',
     'theirs': '最新版を優先する (提出者の該当部分を破棄する)',
 }
+
+
+# 「両方の機能を残す」が自動ではできないときの案内 (押し直しても同じ結果)。
+# 画面のダイアログと、押す前の注意書きの両方に使う
+TOO_LARGE_GUIDE = ('「自分の機能を優先」「最新版を優先」は選べます。両方の'
+                   '機能を残したいときは、この提出を取り下げ、最新版を取得して'
+                   'から自分の変更を入れ直した ZIP で出し直してください。')
 
 
 class ConflictError(Exception):
@@ -70,8 +77,11 @@ def _start_merge(workrepo, branch, base):
     run_git(['checkout', '-B', branch, 'origin/%s' % branch], cwd=workrepo)
     # git 個人設定が無い環境でも動くよう merge 時の識別情報を明示する
     # (統合コミット自体は resolve() が gh のログイン名で記録する)
+    # diff3: 衝突の塊に「分かれる前の元の版」も入れる。塊だけを Claude に
+    # 渡すので、各側が何を変えたかを塊の中で読めるようにする
     proc = _git_raw(['-c', 'user.name=mgtkit-manager',
                      '-c', 'user.email=manager@users.noreply.github.com',
+                     '-c', 'merge.conflictStyle=diff3',
                      'merge', '--no-commit', '--no-ff',
                      'origin/%s' % base], cwd=workrepo)
     conflicted = [p for p in run_git(
@@ -100,7 +110,8 @@ def _read_conflicts(workrepo, conflicted):
 def analyze(branch, config=None, on_progress=None):
     """衝突を検出し、機能レベルの説明を返す.
 
-    戻り値: dict(conflicted=[paths], explanation, merged_clean=bool)
+    戻り値: dict(conflicted=[paths], explanation, merged_clean=bool,
+    both_blocked=「両方の機能を残す」を押させない理由 or None)
     merged_clean=True は衝突なしで取り込めた状態 (resolve('clean') で確定)。
     merge は中断状態のまま返す (resolve か abort を呼ぶこと)。
     """
@@ -121,9 +132,102 @@ def analyze(branch, config=None, on_progress=None):
                 'merged_clean': True}
     progress('ぶつかっている箇所を分析しています...')
     files = _read_conflicts(workrepo, conflicted)
-    explanation = claude_helper.generate_conflict_explanation(files)
+    explanation = claude_helper.generate_conflict_explanation(
+        mergehunks.explain_excerpt(files))
     return {'workrepo': workrepo, 'branch': branch, 'conflicted': conflicted,
-            'explanation': explanation, 'merged_clean': False}
+            'explanation': explanation, 'merged_clean': False,
+            'both_blocked': both_blocked(files)}
+
+
+# 出力の見積もりがこれを超えたら押させない (上限 MERGE_MAX_TOKENS に対し、
+# 見積もりの誤差の分を空ける)
+MERGE_BUDGET_TOKENS = int(claude_helper.MERGE_MAX_TOKENS * 0.8)
+
+
+def both_blocked(files):
+    """「両方の機能を残す」を押す前に止める理由。押せるなら None.
+
+    出力の見積もりが上限を超えるなら、押しても途中で切れて料金だけかかる
+    (提出 #218 で 1 回約 2 ドル、7〜8 分)。押す前に分かるものは押させない。
+    """
+    guarded = [rel for rel in files
+               if any(rel.startswith(p) for p in _PROTECTED_PREFIXES)]
+    if guarded:
+        # 自動修正と同じく、テスト・管理の仕組みは Claude に書かせない
+        return ('テストや管理用のファイル (%s) がぶつかっているため、'
+                '自動では統合できません。' % '、'.join(guarded))
+    try:
+        plan = mergehunks.build(files)
+    except mergehunks.HunkParseError:
+        log.warning('衝突の印を読めませんでした', exc_info=True)
+        return '衝突の箇所を読み取れないため、自動では統合できません。'
+    with_hunks = {h['path'] for h in plan['hunks']}
+    odd = [rel for rel in files if rel not in with_hunks]
+    if odd:
+        # 片方で削除・読めない種類 (画像・Excel など) のぶつかりは印が無く、
+        # 塊ごとの統合では扱えない (そのまま書き戻すと中身を壊す)
+        return ('行どうしではない形でぶつかっているファイル (%s。削除や'
+                '画像・Excel など) があるため、自動では統合できません。'
+                % '、'.join(odd))
+    est = mergehunks.estimate_output_tokens(plan['hunks'])
+    log.info('統合の出力見積もり: %d トークン (塊 %d 個)', est,
+             len(plan['hunks']))
+    if est > MERGE_BUDGET_TOKENS:
+        return ('ぶつかっている箇所が多すぎて、「両方の機能を残す」の'
+                '自動統合では書き切れません (%d か所)。'
+                % len(plan['hunks']))
+    return None
+
+
+
+def _merge_both(workrepo, conflicted, progress):
+    """「両方の機能を残す」: 衝突の塊ごとに Claude に統合させて差し戻す.
+
+    戻り値: 統合内容の説明。失敗は ConflictError (何も書き込まない)。
+    """
+    files = _read_conflicts(workrepo, conflicted)
+    blocked = both_blocked(files)
+    if blocked:
+        raise ConflictError(blocked + TOO_LARGE_GUIDE)
+    plan = mergehunks.build(files)
+    progress('両方の機能を残す形で統合しています (%d か所。数分かかる'
+             'ことがあります)...' % len(plan['hunks']))
+    try:
+        merged = claude_helper.generate_merge(plan['hunks'],
+                                              POLICIES['both'])
+    except claude_helper.ClaudeError as e:
+        if getattr(e, 'too_large', False):
+            raise ConflictError(str(e) + TOO_LARGE_GUIDE)
+        raise ConflictError('自動統合ができませんでした。%s' % e)
+    resolved = {}
+    for item in (merged or {}).get('hunks') or []:
+        resolved[str(item.get('id', ''))] = str(item.get('resolved', ''))
+    if any(mergehunks.has_markers(t) for t in resolved.values()):
+        raise ConflictError('統合結果に未解決の箇所が残ったため中断しました '
+                            '(何も変えていません)。もう一度「統合を実行」を'
+                            '押すか、別の方針を選んでください。')
+    try:
+        out = mergehunks.splice(plan['segments'], resolved)
+    except ValueError as e:
+        log.warning('統合結果の塊がそろいません: %s', e)
+        raise ConflictError('統合結果に抜けている箇所があったため中断しました '
+                            '(何も変えていません)。もう一度「統合を実行」を'
+                            '押すか、別の方針を選んでください。')
+    for rel, text in out.items():
+        err = mergehunks.syntax_error(rel, text)
+        if err or mergehunks.has_markers(text):
+            log.warning('統合結果の検査で不合格: %s %s', rel, err)
+            raise ConflictError('統合結果の %s に書き間違い (%s) が出たため'
+                                '中断しました (何も変えていません)。もう一度'
+                                '「統合を実行」を押すか、別の方針を選んで'
+                                'ください。' % (rel, err or '衝突の印の残り'))
+    for rel, text in out.items():
+        full = os.path.join(workrepo, rel.replace('/', os.sep))
+        with open(full, 'w', encoding='utf-8', newline='') as f:
+            f.write(text)
+        run_git(['add', '--', rel], cwd=workrepo)
+    return (merged.get('summary') or '').strip() or \
+        '両方の機能を残して統合しました。'
 
 
 def abort(analysis):
@@ -164,31 +268,7 @@ def resolve(analysis, policy, config=None, on_progress=None):
                 summary = ('最新版を優先して取り込みました '
                            '(該当箇所のあなたの変更は破棄)。')
             elif policy == 'both':
-                progress('両方の機能を残す形で統合しています...')
-                files = _read_conflicts(workrepo, conflicted)
-                merged = claude_helper.generate_merge(
-                    files, POLICIES['both'])
-                if not merged or not merged.get('files'):
-                    raise ConflictError(
-                        '自動統合を実行できませんでした。API キーの登録と'
-                        'ネットワーク接続を確認するか、別の方針を選んで'
-                        'ください。')
-                allowed = set(conflicted)
-                for item in merged['files']:
-                    rel = str(item.get('path', '')).replace('\\', '/')
-                    if rel not in allowed or any(
-                            rel.startswith(p) for p in _PROTECTED_PREFIXES):
-                        raise ConflictError('統合結果に想定外のファイルが'
-                                            '含まれたため中断しました。')
-                    if '<<<<<<<' in item.get('content', ''):
-                        raise ConflictError('統合結果に未解決の箇所が残った'
-                                            'ため中断しました。')
-                    full = os.path.join(workrepo, rel.replace('/', os.sep))
-                    with open(full, 'w', encoding='utf-8', newline='') as f:
-                        f.write(item['content'])
-                    run_git(['add', '--', rel], cwd=workrepo)
-                summary = merged.get('summary') or \
-                    '両方の機能を残して統合しました。'
+                summary = _merge_both(workrepo, conflicted, progress)
             else:
                 raise ConflictError('統合方針が選択されていません。')
 

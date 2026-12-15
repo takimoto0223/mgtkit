@@ -1050,24 +1050,46 @@ class TestConflicts:
                           cwd=conflict_env['workrepo'])
         assert 'value = 2' in content
 
+    def test_analyze_gives_base_version_in_hunks(self, conflict_env):
+        # diff3: 塊に分かれる前の元の版も入る (塊だけを渡すため)
+        analysis = conflicts.analyze('feature/x-1', {})
+        try:
+            with open(os.path.join(conflict_env['workrepo'], 'app.py'),
+                      encoding='utf-8', errors='replace') as f:
+                text = f.read()
+            assert '|||||||' in text and 'value = 1' in text
+            assert analysis['both_blocked'] is None
+        finally:
+            conflicts.abort(analysis)
+
     def test_resolve_both_via_claude(self, conflict_env, monkeypatch):
-        monkeypatch.setattr(
-            conflicts.claude_helper, 'generate_merge',
-            lambda files, policy: {
-                'summary': '両方の値を保持する形に統合',
-                'files': [{'path': 'app.py',
-                           'content': 'value = 2\nlatest = 3\n'}]})
+        seen = {}
+
+        def fake(hunks, policy):
+            seen['hunks'] = hunks
+            return {'summary': '両方の値を保持する形に統合',
+                    'hunks': [{'id': 'app.py#1',
+                               'resolved': 'value = 2\nlatest = 3\n'}]}
+        monkeypatch.setattr(conflicts.claude_helper, 'generate_merge', fake)
         analysis = conflicts.analyze('feature/x-1', {})
         summary = conflicts.resolve(analysis, 'both', {})
         assert '統合' in summary
+        # 渡すのは塊だけ (提出者・元の版・最新版)
+        h, = seen['hunks']
+        assert h['ours'].startswith('value = 2')
+        assert h['base'] == 'value = 1\n'
+        assert h['theirs'].startswith('value = 3')
         content = run_git(['show', 'origin/feature/x-1:app.py'],
                           cwd=conflict_env['workrepo'])
-        assert 'latest = 3' in content
+        assert content == 'value = 2\nlatest = 3\n'
 
     def test_resolve_both_without_key_aborts(self, conflict_env,
                                              monkeypatch):
+        def no_key(hunks, policy):
+            raise conflicts.claude_helper.ClaudeError(
+                'Claude の API キーが登録されていません。', needs_key=True)
         monkeypatch.setattr(conflicts.claude_helper, 'generate_merge',
-                            lambda files, policy: None)
+                            no_key)
         analysis = conflicts.analyze('feature/x-1', {})
         with pytest.raises(conflicts.ConflictError, match='API キー'):
             conflicts.resolve(analysis, 'both', {})
@@ -1075,6 +1097,52 @@ class TestConflicts:
         status = run_git(['status', '--porcelain'],
                          cwd=conflict_env['workrepo'])
         assert 'UU' not in status
+
+    def test_cut_off_merge_says_too_large_not_api_key(self, conflict_env,
+                                                      monkeypatch):
+        # #218: 上限で切れたのに「API キーとネットワークを確認」と出ていた
+        def cut(hunks, policy):
+            raise conflicts.claude_helper.ClaudeError(
+                'ぶつかっている箇所が多すぎて、自動統合が途中で切れました。',
+                'stop_reason=max_tokens', too_large=True)
+        monkeypatch.setattr(conflicts.claude_helper, 'generate_merge', cut)
+        analysis = conflicts.analyze('feature/x-1', {})
+        with pytest.raises(conflicts.ConflictError) as e:
+            conflicts.resolve(analysis, 'both', {})
+        assert 'API キー' not in str(e.value)
+        assert '取り下げ' in str(e.value)
+
+    def test_too_large_is_stopped_before_calling_claude(self, conflict_env,
+                                                        monkeypatch):
+        # 押しても切れると分かっているものは、料金を使う前に止める
+        monkeypatch.setattr(conflicts, 'MERGE_BUDGET_TOKENS', 10)
+        monkeypatch.setattr(
+            conflicts.claude_helper, 'generate_merge',
+            lambda *a: pytest.fail('Claude を呼んではいけない'))
+        analysis = conflicts.analyze('feature/x-1', {})
+        assert '多すぎ' in analysis['both_blocked']
+        with pytest.raises(conflicts.ConflictError, match='取り下げ'):
+            conflicts.resolve(analysis, 'both', {})
+
+    @pytest.mark.parametrize('reply, words', [
+        ({'summary': '', 'hunks': []}, '抜けて'),
+        ({'summary': '', 'hunks': [{'id': 'app.py#1',
+                                     'resolved': 'value = (2\n'}]},
+         '書き間違い'),
+        ({'summary': '', 'hunks': [{'id': 'app.py#1',
+                                     'resolved': '<<<<<<< HEAD\nv = 2\n'}]},
+         '未解決'),
+    ])
+    def test_bad_merge_reply_writes_nothing(self, conflict_env, monkeypatch,
+                                            reply, words):
+        monkeypatch.setattr(conflicts.claude_helper, 'generate_merge',
+                            lambda hunks, policy: reply)
+        analysis = conflicts.analyze('feature/x-1', {})
+        with pytest.raises(conflicts.ConflictError, match=words):
+            conflicts.resolve(analysis, 'both', {})
+        content = run_git(['show', 'origin/feature/x-1:app.py'],
+                          cwd=conflict_env['workrepo'])
+        assert content.startswith('value = 2  #')   # 提出は元のまま
 
 
 class TestConflictAfterKilledCheckout:
