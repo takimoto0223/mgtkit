@@ -41,13 +41,10 @@ LOSS_BG = '#fff7ed'
 MUTED = '#9ca3af'
 
 # 図の札: 衝突とは「同じ所を両方が変えた」こと。方針ごとに、最新版の更新
-# (#215 など) と提出のそれぞれが生きるか・古い形に戻る / 入らないかを言う
-HIT_STATUS = {'both': ('keep', '✓ 生きる'),
-              'ours': ('loss', '× 重なるファイルでは古い形に戻る'),
-              'theirs': ('keep', '✓ 生きる')}
-CHIP_STATUS = {'both': ('keep', '✓ 生きる'),
-               'ours': ('keep', '✓ 生きる'),
-               'theirs': ('loss', '× 重なるファイルでは入らない')}
+# (#215 など) と提出のそれぞれが生きるか・古い形に戻る / 入らないかを言う。
+# 「重なるファイルでは」は「重なった所だけ」と狭く読めたので、相手の番号を
+# 出して「#215 と重なるファイルは」と書く (管理者 2026-12)
+KEEP = '✓ 生きる'
 # 黒い道 (最新版) は切れない。青い道 (提出) は ① で最新版を合わせ、② 承認が
 # そろうと黒い道に戻って、そこから先が新しい最新版になる (管理者 2026-12:
 # 「黒と青の道の先を示す」)
@@ -57,6 +54,18 @@ NO_POLICY_LABEL = '方針を選ぶと、ここに結果を描きます'
 
 def _short(title, limit=HIT_TITLE_MAX):
     return title if len(title) <= limit else title[:limit] + '…'
+
+
+def _hit_status(facts, policy, pr_label):
+    if policy == 'ours':
+        return 'loss', '× %s と重なるファイルは古い形に戻る' % _mine(pr_label)
+    return 'keep', KEEP
+
+
+def _chip_status(facts, policy):
+    if policy == 'theirs':
+        return 'loss', '× %s と重なるファイルは入らない' % _hit_names(facts)
+    return 'keep', KEEP
 
 
 def _box(x, y, text, size):
@@ -109,7 +118,7 @@ def geometry(facts, pr_label, policy, width=WIDTH):
     status = {}
     if policy and hit_xs:
         # 最新版の更新 (#215 など) が生きるか、古い形に書き戻されるか
-        kind, text = HIT_STATUS[policy]
+        kind, text = _hit_status(facts, policy, pr_label)
         w = _est_w(text, 11)
         x0 = max(RAIL_X0, hit_xs[-1] - w / 2)
         labels['hit_status'] = (x0, RAIL_Y + NODE_R + 4, x0 + w,
@@ -117,7 +126,7 @@ def geometry(facts, pr_label, policy, width=WIDTH):
         status['hit_status'] = kind
     if policy:
         # 提出 (あなたの変更) が生きるか、入らないか。箱の下の左に置く
-        kind, text = CHIP_STATUS[policy]
+        kind, text = _chip_status(facts, policy)
         w = _est_w(text, 11)
         labels['chip_status'] = (chip_x0, chip[3] + 3, chip_x0 + w,
                                  chip[3] + 18, text)
@@ -264,26 +273,89 @@ def explain(facts, policy, pr_label=''):
     """
     n = facts.get('hunks') or 0
     files = _files(facts)
-    hits = '%s (最新版の変更)' % _hit_names(facts)
-    mine = '%s (あなたの変更)' % _mine(pr_label)
+    hn, mn = _hit_names(facts), _mine(pr_label)
+    hits = '%s (最新版の変更)' % hn
+    mine = '%s (あなたの変更)' % mn
+    table = file_table(facts, policy, pr_label)
     if policy == 'both':
         return [('keep', hits, '生きる',
                  '重なる %d か所は、AI が %s の直しの上にあなたの変更を'
-                 '組み合わせて書き直す' % (n, _hit_names(facts))),
+                 '組み合わせて書き直す' % (n, hn)),
                 ('keep', mine, '生きる', '')]
     if policy == 'ours':
-        return [('loss', hits, '古い形に書き戻される',
-                 '%s では、%s が入る前の形 (あなたの提出の中の形) に戻る。'
-                 '重ならない所も含む。ほかのファイルでは生きる'
-                 % (files, _hit_names(facts))),
+        rest = ('%s と重ならないファイルは無い' % mn
+                if table and not table[0][1] else
+                '%s と重ならないファイルでは生きる' % mn)
+        return [('loss', hits, '%s と重なるファイルは古い形に戻る' % mn,
+                 '%s は、%s が入る前の形 (あなたの提出の中の形) に戻る。'
+                 'ファイルの中の重ならない所も含む。%s' % (files, hn, rest)),
                 ('keep', mine, '生きる', '')]
     if policy == 'theirs':
+        if table and not table[1][1]:
+            # 提出の変更が全部重なるファイルの中: 押しても中身は最新版のまま
+            rest = ('%s と重ならないファイルは無いので、統合しても中身は'
+                    '最新版のまま (承認だけやり直しになる)' % hn)
+        else:
+            rest = '%s と重ならないファイルは入る' % hn
         return [('keep', hits, '生きる', ''),
-                ('loss', mine, '入らない',
-                 '%s へのあなたの変更は捨てられる。重ならない所も含む。'
-                 'ほかのファイルでは生きる' % files)]
+                ('loss', mine, '%s と重なるファイルは入らない' % hn,
+                 '%s へのあなたの変更は、ファイルの中の重ならない所も含めて'
+                 '捨てられる。%s' % (files, rest))]
     return [('none', '', '', '方針を選ぶと、押したあとにどうなるかを'
                              'ここに描きます。')]
+
+
+def file_table(facts, policy, pr_label=''):
+    """入るファイル / 入らないファイルの表 [(誰の変更, [入る], [入らない])…].
+
+    重なるファイル (同じ所を両方が変えた = 衝突したファイル。places) は、
+    方針で負けた側の変更がファイルごと入らない。両方が変えても別の所なら
+    重ならず、両方入る。材料が無い・方針が未選択なら [] (表を出さない)。
+    """
+    mine_f = facts.get('mine_files') or []
+    main_f = facts.get('main_files') or []
+    over = {p for p, _, _ in facts.get('places') or []}
+    if not policy or not (mine_f and main_f and over):
+        return []
+    hn = _hit_names(facts) + (' ほか' if facts.get('main_other') else '')
+
+    def split(files, loses):
+        if not loses:
+            return (list(files), [])
+        return ([f for f in files if f not in over],
+                [f for f in files if f in over])
+    return [('%s (最新版の変更)' % hn,) + split(main_f, policy == 'ours'),
+            ('%s (あなたの変更)' % _mine(pr_label),)
+            + split(mine_f, policy == 'theirs')]
+
+
+def _file_table_view(rows):
+    def cell(content, w=None, head=False):
+        return ft.Container(content, width=w, expand=w is None,
+                            padding=ft.Padding(8, 5, 8, 5),
+                            bgcolor='#eef2f7' if head else None)
+
+    def names(files, col):
+        if not files:
+            return ft.Text('なし', size=12, color=MUTED)
+        return ft.Column([ft.Text(f, size=12, color=col, selectable=True)
+                          for f in files], spacing=1, tight=True)
+
+    bold = ft.FontWeight.BOLD
+    lines = [ft.Row([cell(ft.Text('', size=12), 150, True),
+                     cell(ft.Text('✓ 入るファイル', size=12, color=GREEN,
+                                  weight=bold), head=True),
+                     cell(ft.Text('× 入らないファイル', size=12, color=LOSS,
+                                  weight=bold), head=True)], spacing=0)]
+    for who, keep, lose in rows:
+        lines.append(ft.Row([cell(ft.Text(who, size=12, color=INK,
+                                          weight=bold), 150),
+                             cell(names(keep, INK)),
+                             cell(names(lose, LOSS))],
+                            spacing=0,
+                            vertical_alignment=ft.CrossAxisAlignment.START))
+    return ft.Container(ft.Column(lines, spacing=0, tight=True),
+                        border=ft.Border.all(1, '#e5e7eb'), border_radius=6)
 
 
 COMMON_NOTE = ('どれを選んでも、統合のあと承認はやり直しになり、新しい β版で'
@@ -307,6 +379,9 @@ def build(facts, pr_label, policy, width=WIDTH, font_family=None):
             spans.append(ft.TextSpan('。' + note, ft.TextStyle(
                 color=LOSS if kind == 'loss' else SUB)))
         rows.append(ft.Text(spans=spans, size=12.5))
+    table = file_table(facts, policy, pr_label)
+    if table:
+        rows.append(_file_table_view(table))
     return ft.Container(
         ft.Column([build_figure(facts, pr_label, policy, width,
                                 font_family)] + rows,

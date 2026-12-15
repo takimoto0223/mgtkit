@@ -3100,9 +3100,9 @@ def main(page: ft.Page):
                     ft.Radio(value='both',
                              label='両方の機能を残す (推奨)'),
                     ft.Radio(value='ours',
-                             label='あなたの機能を優先 (重なるファイルには最新版の変更が入らない)'),
+                             label='あなたの機能を優先 (最新版と重なるファイルは、最新版の変更が入らない)'),
                     ft.Radio(value='theirs',
-                             label='最新版を優先 (重なるファイルにはあなたの変更が入らない)'),
+                             label='最新版を優先 (最新版と重なるファイルは、あなたの変更が入らない)'),
                 ]))
 
                 def cancel(_):

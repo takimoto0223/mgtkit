@@ -1157,6 +1157,8 @@ class TestMergeFacts:
             assert f['main_other'] == 0
             assert f['hunks'] == 1
             assert f['places'] == [('app.py', 1, [])]
+            assert 'app.py' in f['mine_files']     # 入る / 入らないの表の材料
+            assert 'app.py' in f['main_files']
             assert f['base_tag']          # タグが無ければ元の版の短い番号
         finally:
             conflicts.abort(analysis)

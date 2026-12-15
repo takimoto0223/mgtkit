@@ -11,6 +11,9 @@ FACTS = {
     'places': [('ratio_pipeline.py', 2, ['run_steel_check']),
                ('rc_check.py', 14, ['E_RC_AIJ', 'SA_RW4_HMD', '_mcolon'])],
     'hunks': 16,
+    'mine_files': ['app.py', 'rc_check.py', 'ratio_pipeline.py',
+                   'static/app.js'],
+    'main_files': ['rc_check.py', 'ratio_pipeline.py'],
 }
 PR = '#218 検定比クリックで検定詳細を表示に'
 POLICIES = ['both', 'ours', 'theirs', None]
@@ -72,11 +75,16 @@ def test_explain_says_which_change_survives():
                 mergeview.explain(FACTS, policy, PR)]
     assert rows('both') == [('keep', '#215 (最新版の変更)', '生きる'),
                             ('keep', '#218 (あなたの変更)', '生きる')]
+    # 「重なるファイルでは」は狭く読めるので、相手の番号で「#215 と重なる
+    # ファイルは」と言う (管理者 2026-12)
     assert rows('ours') == [('loss', '#215 (最新版の変更)',
-                             '古い形に書き戻される'),
+                             '#218 と重なるファイルは古い形に戻る'),
                             ('keep', '#218 (あなたの変更)', '生きる')]
     assert rows('theirs') == [('keep', '#215 (最新版の変更)', '生きる'),
-                              ('loss', '#218 (あなたの変更)', '入らない')]
+                              ('loss', '#218 (あなたの変更)',
+                               '#215 と重なるファイルは入らない')]
+    assert '#215 と重ならないファイルは入る' in \
+        mergeview.explain(FACTS, 'theirs', PR)[1][3]
     ours_note = mergeview.explain(FACTS, 'ours', PR)[0][3]
     assert 'rc_check.py' in ours_note and '#215 が入る前' in ours_note
     assert '16 か所' in mergeview.explain(FACTS, 'both', PR)[0][3]
@@ -103,3 +111,25 @@ def test_build_with_missing_facts(policy):
     # 材料が取れなかったときも図は描ける
     assert mergeview.build({}, PR, policy) is not None
     assert mergeview.build(FACTS, PR, policy, width=530) is not None
+
+
+def test_file_table_splits_by_overlap():
+    t = mergeview.file_table(FACTS, 'theirs', PR)
+    assert t == [('#215 (最新版の変更)', ['rc_check.py', 'ratio_pipeline.py'],
+                  []),
+                 ('#218 (あなたの変更)', ['app.py', 'static/app.js'],
+                  ['rc_check.py', 'ratio_pipeline.py'])]
+    t = mergeview.file_table(FACTS, 'ours', PR)
+    assert t[0] == ('#215 (最新版の変更)', [],
+                    ['rc_check.py', 'ratio_pipeline.py'])
+    assert t[1][2] == []
+    assert all(not lose for _, _, lose in
+               mergeview.file_table(FACTS, 'both', PR))
+    assert mergeview.file_table(FACTS, None, PR) == []
+    assert mergeview.file_table({}, 'theirs', PR) == []   # 材料なし → 表なし
+
+
+def test_theirs_with_every_file_overlapping_says_nothing_changes():
+    # 提出の変更が全部重なるファイルの中なら、押しても中身は最新版のまま
+    facts = dict(FACTS, mine_files=['rc_check.py', 'ratio_pipeline.py'])
+    assert '中身は最新版のまま' in mergeview.explain(facts, 'theirs', PR)[1][3]

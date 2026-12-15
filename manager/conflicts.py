@@ -157,11 +157,12 @@ def merge_facts(workrepo, base, files):
 
     戻り値: dict(base_tag, main_hits=[重なるファイルを変えた最新版の更新の題],
     main_other=それ以外の最新版の更新の数,
-    places=[(path, 重なる箇所の数, [所属の関数名…])], hunks=箇所の合計)
+    places=[(path, 重なる箇所の数, [所属の関数名…])], hunks=箇所の合計,
+    mine_files=[提出が変えたファイル], main_files=[最新版が変えたファイル])
     取れなかった項目は空のまま返す (図は描ける範囲で描く)。
     """
     facts = {'base_tag': '', 'main_hits': [], 'main_other': 0,
-             'places': [], 'hunks': 0}
+             'places': [], 'hunks': 0, 'mine_files': [], 'main_files': []}
     try:
         mb = run_git(['merge-base', 'HEAD', 'origin/%s' % base],
                      cwd=workrepo).strip()
@@ -179,6 +180,12 @@ def merge_facts(workrepo, base, files):
         # 古い順に並べる (図の左から右へ)
         facts['main_hits'] = [_short_title(h) for h in reversed(hits)]
         facts['main_other'] = max(0, len(allsub) - len(hits))
+        # 入るファイル / 入らないファイルの表の材料 (元にした版からの差)
+        for key, tip in (('mine_files', 'HEAD'),
+                         ('main_files', 'origin/%s' % base)):
+            facts[key] = [ln for ln in run_git(
+                ['diff', '--name-only', mb, tip],
+                cwd=workrepo).splitlines() if ln.strip()]
     except (GitError, OSError):
         log.warning('統合の図の材料を取れませんでした', exc_info=True)
     try:
