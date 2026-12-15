@@ -1103,7 +1103,8 @@ class TestConflicts:
         # #218: 上限で切れたのに「API キーとネットワークを確認」と出ていた
         def cut(hunks, policy):
             raise conflicts.claude_helper.ClaudeError(
-                'ぶつかっている箇所が多すぎて、自動統合が途中で切れました。',
+                '最新版と重なる変更が大きく、組み合わせが最後まで終わりません'
+                'でした。',
                 'stop_reason=max_tokens', too_large=True)
         monkeypatch.setattr(conflicts.claude_helper, 'generate_merge', cut)
         analysis = conflicts.analyze('feature/x-1', {})
@@ -1120,7 +1121,7 @@ class TestConflicts:
             conflicts.claude_helper, 'generate_merge',
             lambda *a: pytest.fail('Claude を呼んではいけない'))
         analysis = conflicts.analyze('feature/x-1', {})
-        assert '多すぎ' in analysis['both_blocked']
+        assert '大きさを超えて' in analysis['both_blocked']
         with pytest.raises(conflicts.ConflictError, match='取り下げ'):
             conflicts.resolve(analysis, 'both', {})
 
@@ -1143,6 +1144,68 @@ class TestConflicts:
         content = run_git(['show', 'origin/feature/x-1:app.py'],
                           cwd=conflict_env['workrepo'])
         assert content.startswith('value = 2  #')   # 提出は元のまま
+
+
+class TestMergeFacts:
+    """方針ごとの図の材料 (conflicts.merge_facts)."""
+
+    def test_facts_of_simple_conflict(self, conflict_env):
+        analysis = conflicts.analyze('feature/x-1', {})
+        try:
+            f = analysis['facts']
+            assert f['main_hits'] == ['main advance']
+            assert f['main_other'] == 0
+            assert f['hunks'] == 1
+            assert f['places'] == [('app.py', 1, [])]
+            assert f['base_tag']          # タグが無ければ元の版の短い番号
+        finally:
+            conflicts.abort(analysis)
+
+    def test_short_title_puts_number_first(self):
+        assert conflicts._short_title('RC柱の修正 (#215)') == '#215 RC柱の修正'
+        assert conflicts._short_title('題だけ') == '題だけ'
+
+
+def test_ours_takes_the_whole_file(tmp_path, monkeypatch):
+    """「自分の機能を優先」は重なるファイルを丸ごと提出者の版にする.
+
+    重ならない所の最新版の変更も消える (現状の動作を固定する。統合
+    ダイアログの図と説明はこの動作どおりに描く)。
+    """
+    origin = tmp_path / 'origin.git'
+    _git(['init', '--bare', '-b', 'main', str(origin)], cwd=tmp_path)
+    seed = tmp_path / 'seed'
+    seed.mkdir()
+    _git(['init', '-b', 'main', '.'], cwd=seed)
+    lines = ['a = 1\n'] + ['# pad\n'] * 10 + ['b = 1\n']
+    (seed / 'm.py').write_text(''.join(lines))
+    _git(['add', '-A'], cwd=seed)
+    _git(['-c', 'user.name=t', '-c', 'user.email=t@e.com',
+          'commit', '-m', 'base'], cwd=seed)
+    _git(['checkout', '-b', 'feature/x-1'], cwd=seed)
+    (seed / 'm.py').write_text(''.join(['a = 2\n'] + lines[1:]))
+    _git(['-c', 'user.name=t', '-c', 'user.email=t@e.com',
+          'commit', '-am', 'feature'], cwd=seed)
+    _git(['checkout', 'main'], cwd=seed)
+    (seed / 'm.py').write_text(''.join(['a = 3\n'] + lines[1:-1]
+                                       + ['b = 3\n']))
+    _git(['-c', 'user.name=t', '-c', 'user.email=t@e.com',
+          'commit', '-am', 'main advance'], cwd=seed)
+    _git(['remote', 'add', 'origin', str(origin)], cwd=seed)
+    _git(['push', 'origin', 'main', 'feature/x-1'], cwd=seed)
+    workrepo = tmp_path / 'workrepo'
+    _git(['clone', str(origin), str(workrepo)], cwd=tmp_path)
+    monkeypatch.setattr(conflicts, 'ensure_work_repo',
+                        lambda slug, d: str(workrepo))
+    monkeypatch.setattr(conflicts.ghcli, 'run_gh',
+                        lambda args, timeout=60: 'resolver\n')
+    monkeypatch.setattr(conflicts.claude_helper,
+                        'generate_conflict_explanation', lambda f: '説明')
+    analysis = conflicts.analyze('feature/x-1', {})
+    conflicts.resolve(analysis, 'ours', {})
+    content = run_git(['show', 'origin/feature/x-1:m.py'], cwd=str(workrepo))
+    assert content.startswith('a = 2\n')
+    assert content.endswith('b = 1\n')      # 重ならない b = 3 も消える
 
 
 class TestConflictAfterKilledCheckout:

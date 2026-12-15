@@ -425,8 +425,9 @@ def generate_merge(hunks, policy_instruction):
         # 案内を出していたのが #218 の失敗
         log.warning('統合の出力が長さの上限 (%d) で切れました',
                     MERGE_MAX_TOKENS)
-        raise ClaudeError('ぶつかっている箇所が多すぎて、自動統合が途中で'
-                          '切れました。', 'stop_reason=max_tokens',
+        raise ClaudeError('最新版と重なる変更が大きく、「両方の機能を残す」の'
+                          '組み合わせが最後まで終わりませんでした。',
+                          'stop_reason=max_tokens',
                           too_large=True)
     text = next((b.text for b in response.content if b.type == 'text'),
                 None)

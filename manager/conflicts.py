@@ -13,6 +13,7 @@
 """
 import logging
 import os
+import re
 import subprocess
 import sys
 
@@ -26,14 +27,14 @@ log = logging.getLogger(__name__)
 
 POLICIES = {
     'both': '両方の機能を残す (提出者の変更と最新版の変更を矛盾なく共存させる)',
-    'ours': '提出者の機能を優先する (最新版側の該当部分を破棄する)',
-    'theirs': '最新版を優先する (提出者の該当部分を破棄する)',
+    'ours': '提出者の機能を優先する (重なるファイルは丸ごと提出者の版にする)',
+    'theirs': '最新版を優先する (重なるファイルは丸ごと最新版にする)',
 }
 
 
 # 「両方の機能を残す」が自動ではできないときの案内 (押し直しても同じ結果)。
 # 画面のダイアログと、押す前の注意書きの両方に使う
-TOO_LARGE_GUIDE = ('「自分の機能を優先」「最新版を優先」は選べます。両方の'
+TOO_LARGE_GUIDE = ('「あなたの機能を優先」「最新版を優先」は選べます。両方の'
                    '機能を残したいときは、この提出を取り下げ、最新版を取得して'
                    'から自分の変更を入れ直した ZIP で出し直してください。')
 
@@ -136,7 +137,66 @@ def analyze(branch, config=None, on_progress=None):
         mergehunks.explain_excerpt(files))
     return {'workrepo': workrepo, 'branch': branch, 'conflicted': conflicted,
             'explanation': explanation, 'merged_clean': False,
-            'both_blocked': both_blocked(files)}
+            'both_blocked': both_blocked(files),
+            'facts': merge_facts(workrepo, base, files)}
+
+
+_PR_NO_RE = re.compile(r'\s*\(#(\d+)\)\s*$')
+
+
+def _short_title(subject):
+    """「題 (#215)」→「#215 題」(図に番号を先に出す)."""
+    m = _PR_NO_RE.search(subject)
+    if not m:
+        return subject.strip()
+    return '#%s %s' % (m.group(1), subject[:m.start()].strip())
+
+
+def merge_facts(workrepo, base, files):
+    """方針ごとの図 (承認タブの統合ダイアログ) の材料.
+
+    戻り値: dict(base_tag, main_hits=[重なるファイルを変えた最新版の更新の題],
+    main_other=それ以外の最新版の更新の数,
+    places=[(path, 重なる箇所の数, [所属の関数名…])], hunks=箇所の合計)
+    取れなかった項目は空のまま返す (図は描ける範囲で描く)。
+    """
+    facts = {'base_tag': '', 'main_hits': [], 'main_other': 0,
+             'places': [], 'hunks': 0}
+    try:
+        mb = run_git(['merge-base', 'HEAD', 'origin/%s' % base],
+                     cwd=workrepo).strip()
+        tag = _git_raw(['describe', '--tags', '--abbrev=0', mb],
+                       cwd=workrepo)
+        facts['base_tag'] = tag.stdout.strip() if tag.returncode == 0 \
+            else mb[:7]
+        rng = '%s..origin/%s' % (mb, base)
+        allsub = [ln for ln in run_git(
+            ['log', '--first-parent', '--format=%s', rng],
+            cwd=workrepo).splitlines() if ln.strip()]
+        hits = [ln for ln in run_git(
+            ['log', '--first-parent', '--format=%s', rng, '--']
+            + list(files), cwd=workrepo).splitlines() if ln.strip()]
+        # 古い順に並べる (図の左から右へ)
+        facts['main_hits'] = [_short_title(h) for h in reversed(hits)]
+        facts['main_other'] = max(0, len(allsub) - len(hits))
+    except (GitError, OSError):
+        log.warning('統合の図の材料を取れませんでした', exc_info=True)
+    try:
+        plan = mergehunks.build(files)
+    except mergehunks.HunkParseError:
+        return facts
+    for rel in files:
+        hs = [h for h in plan['hunks'] if h['path'] == rel]
+        names = []
+        for h in hs:
+            if h['scope']:
+                nm = re.sub(r'^(async\s+def|def|class|function)\s+', '',
+                            h['scope'][-1]).split('(')[0].rstrip(':').strip()
+                if nm and nm not in names:
+                    names.append(nm)
+        facts['places'].append((rel, len(hs), names))
+    facts['hunks'] = len(plan['hunks'])
+    return facts
 
 
 # 出力の見積もりがこれを超えたら押させない (上限 MERGE_MAX_TOKENS に対し、
@@ -154,27 +214,28 @@ def both_blocked(files):
                if any(rel.startswith(p) for p in _PROTECTED_PREFIXES)]
     if guarded:
         # 自動修正と同じく、テスト・管理の仕組みは Claude に書かせない
-        return ('テストや管理用のファイル (%s) がぶつかっているため、'
-                '自動では統合できません。' % '、'.join(guarded))
+        return ('テストや管理用のファイル (%s) が最新版と重なっているため、'
+                '「両方の機能を残す」は使えません。' % '、'.join(guarded))
     try:
         plan = mergehunks.build(files)
     except mergehunks.HunkParseError:
         log.warning('衝突の印を読めませんでした', exc_info=True)
-        return '衝突の箇所を読み取れないため、自動では統合できません。'
+        return ('最新版と重なる箇所を読み取れないため、「両方の機能を'
+                '残す」は使えません。')
     with_hunks = {h['path'] for h in plan['hunks']}
     odd = [rel for rel in files if rel not in with_hunks]
     if odd:
         # 片方で削除・読めない種類 (画像・Excel など) のぶつかりは印が無く、
         # 塊ごとの統合では扱えない (そのまま書き戻すと中身を壊す)
-        return ('行どうしではない形でぶつかっているファイル (%s。削除や'
-                '画像・Excel など) があるため、自動では統合できません。'
-                % '、'.join(odd))
+        return ('削除や画像・Excel など、行ごとに組み合わせられない'
+                'ファイル (%s) が最新版と重なっているため、「両方の機能を'
+                '残す」は使えません。' % '、'.join(odd))
     est = mergehunks.estimate_output_tokens(plan['hunks'])
     log.info('統合の出力見積もり: %d トークン (塊 %d 個)', est,
              len(plan['hunks']))
     if est > MERGE_BUDGET_TOKENS:
-        return ('ぶつかっている箇所が多すぎて、「両方の機能を残す」の'
-                '自動統合では書き切れません (%d か所)。'
+        return ('最新版と重なる変更が %d か所あり、「両方の機能を残す」で'
+                '自動で組み合わせられる大きさを超えています。'
                 % len(plan['hunks']))
     return None
 
@@ -258,15 +319,19 @@ def resolve(analysis, policy, config=None, on_progress=None):
                 for rel in conflicted:
                     run_git(['checkout', '--ours', '--', rel], cwd=workrepo)
                     run_git(['add', '--', rel], cwd=workrepo)
+                # 重なるファイルは丸ごと提出者の版 (重ならない所の最新版の
+                # 変更も消える)。統合ダイアログの図 (mergeview) もそう描く
                 summary = ('あなたの変更を優先して最新版を取り込みました '
-                           '(該当箇所の最新版側の変更は破棄)。')
+                           '(重なるファイルは丸ごとあなたの版。そのファイル'
+                           'への最新版の変更は破棄)。')
             elif policy == 'theirs':
                 for rel in conflicted:
                     run_git(['checkout', '--theirs', '--', rel],
                             cwd=workrepo)
                     run_git(['add', '--', rel], cwd=workrepo)
                 summary = ('最新版を優先して取り込みました '
-                           '(該当箇所のあなたの変更は破棄)。')
+                           '(重なるファイルは丸ごと最新版。そのファイル'
+                           'へのあなたの変更は破棄)。')
             elif policy == 'both':
                 summary = _merge_both(workrepo, conflicted, progress)
             else:

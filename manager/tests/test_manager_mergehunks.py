@@ -120,7 +120,7 @@ class TestGenerateMergeFailures:
         self._fake(monkeypatch, 'max_tokens', '{"summary": "途')
         with pytest.raises(claude_helper.ClaudeError) as e:
             claude_helper.generate_merge(self.HUNKS, '両方')
-        assert e.value.too_large and '途中で切れ' in str(e.value)
+        assert e.value.too_large and '最後まで終わりません' in str(e.value)
 
     def test_ok(self, monkeypatch):
         pytest.importorskip('anthropic')

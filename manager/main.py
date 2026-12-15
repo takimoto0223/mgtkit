@@ -19,7 +19,8 @@ import webbrowser
 from . import (autofix, claude_helper, conflicts, diffdialog, diffview,
                feedback, ghcli,
                history, historyview, installer, launcher, localstate,
-               logsetup, migrate, notesview, paths, reviewcache, reviews,
+               logsetup, mergeview, migrate, notesview, paths,
+               reviewcache, reviews,
                rocketfx,
                safeio, selfupdate, settings, standalone, submit, uiguard,
                updater, usage)
@@ -3099,9 +3100,9 @@ def main(page: ft.Page):
                     ft.Radio(value='both',
                              label='両方の機能を残す (推奨)'),
                     ft.Radio(value='ours',
-                             label='自分の機能を優先 (最新版側の該当部分を破棄)'),
+                             label='あなたの機能を優先 (重なるファイルには最新版の変更が入らない)'),
                     ft.Radio(value='theirs',
-                             label='最新版を優先 (自分の該当部分を破棄)'),
+                             label='最新版を優先 (重なるファイルにはあなたの変更が入らない)'),
                 ]))
 
                 def cancel(_):
@@ -3184,13 +3185,24 @@ def main(page: ft.Page):
                         color='#9ca3af')
                     ex_btn.disabled = True
                     ex_btn.bgcolor = '#9ca3af'
+                # 選んだ方針で「押したらどうなるか」の図と説明を描き直す
+                # (言葉だけでは何が残り何が消えるか想像できない。2026-12)
+                pr_label = '#%d %s' % (pr['number'], pr.get('title') or '')
+                font = getattr(page.theme, 'font_family', None)
+                view_box = ft.Container(mergeview.build(
+                    analysis.get('facts') or {}, pr_label, policy.value,
+                    width=530, font_family=font))
 
-                    def on_pick(_):
+                def on_pick(_):
+                    if blocked:
                         ex_btn.disabled = not policy.value
                         ex_btn.bgcolor = ('#9ca3af' if ex_btn.disabled
                                           else NAVY)
-                        page.update()
-                    policy.on_change = on_pick
+                    view_box.content = mergeview.build(
+                        analysis.get('facts') or {}, pr_label,
+                        policy.value, width=530, font_family=font)
+                    page.update()
+                policy.on_change = on_pick
                 if not analysis['merged_clean']:
                     body.append(policy)
                     if blocked:
@@ -3199,6 +3211,10 @@ def main(page: ft.Page):
                                     size=12.5, color=AMBER),
                             padding=ft.Padding(10, 8, 10, 8),
                             border_radius=6, bgcolor='#fffbeb'))
+                    body.append(view_box)
+                    # どの方針でも同じ注意は、図の枠の外に 1 回だけ
+                    body.append(ft.Text(mergeview.COMMON_NOTE, size=12,
+                                        color='#6b7280'))
                 t5_status.value = ''
                 page.show_dialog(ft.AlertDialog(
                     modal=True,
