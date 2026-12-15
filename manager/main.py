@@ -3178,10 +3178,17 @@ def main(page: ft.Page):
                     policy.content.controls[0].label = (
                         '両方の機能を残す (この提出では使えません)')
                     policy.value = None
+                    # 色を指定したボタン・選択肢は、無効にしても見た目が変わらない
+                    # (実画面で確認)。灰色にして「押せない」と分かるようにする
+                    policy.content.controls[0].label_style = ft.TextStyle(
+                        color='#9ca3af')
                     ex_btn.disabled = True
+                    ex_btn.bgcolor = '#9ca3af'
 
                     def on_pick(_):
                         ex_btn.disabled = not policy.value
+                        ex_btn.bgcolor = ('#9ca3af' if ex_btn.disabled
+                                          else NAVY)
                         page.update()
                     policy.on_change = on_pick
                 if not analysis['merged_clean']:
