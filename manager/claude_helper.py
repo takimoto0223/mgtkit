@@ -51,12 +51,21 @@ _STATUS_HINTS = {
 }
 
 
-def _status_error(status_code, again='提出し直して'):
+def _status_error(status_code, again='提出し直して', api_message=''):
     """APIStatusError を利用者向けの ClaudeError に翻訳する.
 
     again: やり直しの言い方 (提出なら「提出し直して」、統合なら
     「統合し直して」)。
+    api_message: API が返した英語の理由 (e.message)。残高不足は 400 で
+    返るので、番号ではなく文面で見分ける。
     """
+    if 'credit balance' in (api_message or '').lower():
+        # メンバー本人のキーの残高切れ。管理者に連絡しても直らない
+        return ClaudeError(
+            'Claude の API キーの残高 (クレジット) が足りません。'
+            'Claude Console の Billing でクレジットを足してから、もう一度%s'
+            'ください (料金はご自身のキーにかかります)。' % again,
+            'HTTP %s credit balance too low' % status_code)
     hint = _STATUS_HINTS.get(status_code)
     if hint:
         hint = hint.replace('提出し直して', again)
@@ -156,9 +165,11 @@ def _generate(prompt, max_tokens=1500, strict=False):
                                'ネットワーク接続を確認してください。',
                        'APIConnectionError')
     except anthropic.APIStatusError as e:
-        log.warning('Claude API エラー: %s', e.status_code)
+        log.warning('Claude API エラー: %s %s', e.status_code,
+                    getattr(e, 'message', ''))
         if strict:
-            raise _status_error(e.status_code)
+            raise _status_error(e.status_code,
+                                api_message=getattr(e, 'message', ''))
         return None
     except Exception as e:
         log.exception('Claude API 呼び出しで予期しないエラー')
@@ -410,8 +421,10 @@ def generate_merge(hunks, policy_instruction):
                           '確認してから、もう一度「統合を実行」を押して'
                           'ください。', 'APIConnectionError')
     except anthropic.APIStatusError as e:
-        log.warning('Claude API エラー: %s', e.status_code)
-        raise _status_error(e.status_code, again='統合し直して')
+        log.warning('Claude API エラー: %s %s', e.status_code,
+                    getattr(e, 'message', ''))
+        raise _status_error(e.status_code, again='統合し直して',
+                            api_message=getattr(e, 'message', ''))
     except Exception as e:
         log.exception('統合生成で予期しないエラー')
         raise ClaudeError('Claude の呼び出しで予期しないエラーが起きました。',
