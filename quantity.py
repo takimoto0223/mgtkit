@@ -460,7 +460,8 @@ def rc_wall_line_quantities(mgt_path, rebar_settings):
     """線材(梁・柱要素形式)壁パネルの縦横筋・端部補強筋質量とコンクリート体積.
 
     rebar_settings: {断面番号(int): {'v_dia','v_pitch','h_dia','h_pitch',
-                     'layer'('single'|'double'), 'edge_num'}}
+                     'layer'('single'|'double'), 'layers'(3|4: 3列・4列配筋。
+                     省略可), 'edge_num'}}
       断面検定タブの「配筋の無いRC断面」入力(壁)と同じ項目・意味で、
       断面番号ごとにユーザーが指定する。厚みt・壁長Dは断面(中実角)から、
       高さは要素長さ(節点間距離)から取得する。edge_num は端部補強筋の
@@ -503,6 +504,10 @@ def rc_wall_line_quantities(mgt_path, rebar_settings):
         concrete_m3 += ele_concrete
 
         layer_mult = 1.0 if str(cfg.get('layer', 'double')) == 'single' else 2.0
+        # 3列・4列配筋 ('layers' = 壁厚方向の列数。断面検定タブの RC壁の
+        # 3列・4列配筋と同じ設定。ユーザー承認による拡張 2026-12-08)
+        if float(cfg.get('layers', 0) or 0) >= 3:
+            layer_mult = float(cfg['layers'])
         v_dia = float(cfg.get('v_dia', 0) or 0)
         v_pitch = float(cfg.get('v_pitch', 0) or 0)
         h_dia = float(cfg.get('h_dia', 0) or 0)
