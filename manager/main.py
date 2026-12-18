@@ -19,7 +19,7 @@ import webbrowser
 from . import (autofix, claude_helper, conflicts, diffdialog, diffview,
                feedback, ghcli,
                history, historyview, installer, launcher, localstate,
-               logsetup, mergeview, migrate, notesview, paths,
+               logsetup, migrate, notesview, paths,
                reviewcache, reviews,
                rocketfx,
                safeio, selfupdate, settings, standalone, submit, uiguard,
@@ -3096,16 +3096,7 @@ def main(page: ft.Page):
                     page.update()
                     return
 
-                policy = ft.RadioGroup(value='both', content=ft.Column([
-                    ft.Radio(value='both',
-                             label='両方の機能を残す (推奨)'),
-                    ft.Radio(value='ours',
-                             label='あなたの機能を優先 (最新版と重なるファイルは、最新版の変更が入らない)'),
-                    ft.Radio(value='theirs',
-                             label='最新版を優先 (最新版と重なるファイルは、あなたの変更が入らない)'),
-                ]))
-
-                def cancel(_):
+                def cancel(_, done='統合を取り消しました。'):
                     # 先にダイアログを閉じて反応を見せ、後片付けは裏で行う
                     page.pop_dialog()
                     _t5_progress('統合を取り消しています...')
@@ -3113,7 +3104,7 @@ def main(page: ft.Page):
                     def undo():
                         try:
                             conflicts.abort(analysis)
-                            t5_status.value = '統合を取り消しました。'
+                            t5_status.value = done
                         except Exception as e:
                             log.exception('conflict abort failed')
                             t5_status.value = (str(e)
@@ -3140,8 +3131,7 @@ def main(page: ft.Page):
                         # 上書きするので、状態行だけだと結果が消える
                         try:
                             summary = conflicts.resolve(
-                                analysis, policy.value, config,
-                                on_progress=_t5_progress)
+                                analysis, config, on_progress=_t5_progress)
                             # 内容が変わったので全員の承認・却下を仕切り直す
                             try:
                                 reviews.reset_all_reviews(pr['number'],
@@ -3167,64 +3157,53 @@ def main(page: ft.Page):
                         _show_merge_result(pr['number'], *result)
                     run_bg(run_resolve)
 
-                ex_btn = ft.FilledButton('統合を実行', on_click=execute,
-                                         bgcolor=NAVY, color='#ffffff')
-                body = [ft.Text(analysis['explanation'], size=13)]
-                blocked = analysis.get('both_blocked')
-                if blocked:
-                    # 押しても途中で切れて料金だけかかるものは、押す前に
-                    # 止める。方針は人に選び直してもらう (勝手に片側を
-                    # 選んでおくと、そのまま押されて片方の変更が消える)
-                    policy.content.controls[0].disabled = True
-                    policy.content.controls[0].label = (
-                        '両方の機能を残す (この提出では使えません)')
-                    policy.value = None
-                    # 色を指定したボタン・選択肢は、無効にしても見た目が変わらない
-                    # (実画面で確認)。灰色にして「押せない」と分かるようにする
-                    policy.content.controls[0].label_style = ft.TextStyle(
-                        color='#9ca3af')
-                    ex_btn.disabled = True
-                    ex_btn.bgcolor = '#9ca3af'
-                # 選んだ方針で「押したらどうなるか」の図と説明を描き直す
-                # (言葉だけでは何が残り何が消えるか想像できない。2026-12)
-                pr_label = '#%d %s' % (pr['number'], pr.get('title') or '')
-                font = getattr(page.theme, 'font_family', None)
-                view_box = ft.Container(mergeview.build(
-                    analysis.get('facts') or {}, pr_label, policy.value,
-                    width=530, font_family=font))
-
-                def on_pick(_):
-                    if blocked:
-                        ex_btn.disabled = not policy.value
-                        ex_btn.bgcolor = ('#9ca3af' if ex_btn.disabled
-                                          else NAVY)
-                    view_box.content = mergeview.build(
-                        analysis.get('facts') or {}, pr_label,
-                        policy.value, width=530, font_family=font)
-                    page.update()
-                policy.on_change = on_pick
-                if not analysis['merged_clean']:
-                    body.append(policy)
-                    if blocked:
-                        body.append(ft.Container(
-                            ft.Text(blocked + conflicts.TOO_LARGE_GUIDE,
-                                    size=12.5, color=AMBER),
-                            padding=ft.Padding(10, 8, 10, 8),
-                            border_radius=6, bgcolor='#fffbeb'))
-                    body.append(view_box)
-                    # どの方針でも同じ注意は、図の枠の外に 1 回だけ
-                    body.append(ft.Text(mergeview.COMMON_NOTE, size=12,
-                                        color='#6b7280'))
+                blocked = (None if analysis['merged_clean']
+                           else analysis.get('both_blocked'))
+                body = [] if blocked else [
+                    ft.Text(analysis['explanation'], size=13)]
+                if analysis['merged_clean']:
+                    ex_btn = ft.FilledButton('統合を実行', on_click=execute,
+                                             bgcolor=NAVY, color='#ffffff')
+                    actions = [ft.TextButton('キャンセル', on_click=cancel),
+                               ex_btn]
+                elif blocked:
+                    # 自動では合わせられない提出は、押させずに出し直しを
+                    # 案内する (押しても途中で切れて料金だけかかる・片方の
+                    # 変更を丸ごと捨てる選択肢は置かない。2026-12)
+                    body.append(ft.Container(
+                        ft.Text(blocked + conflicts.TOO_LARGE_GUIDE,
+                                size=12.5, color=AMBER, selectable=True),
+                        padding=ft.Padding(10, 8, 10, 8),
+                        border_radius=6, bgcolor='#fffbeb'))
+                    ex_btn = None
+                    actions = [ft.FilledButton(
+                                   '閉じる', bgcolor=NAVY, color='#ffffff',
+                                   on_click=lambda e: cancel(
+                                       e, done='#%d は今のままです (何も'
+                                               '変えていません)。'
+                                               % pr['number']))]
+                else:
+                    body.append(ft.Text(
+                        '「最新版と合わせる」を押すと、最新版と重なる所だけ'
+                        'を AI が組み合わせ、あなたの変更と最新版の直しを'
+                        '両方残します。重ならない所はそのまま両方入ります。',
+                        size=12.5, color='#374151'))
+                    body.append(ft.Text(
+                        '合わせたあと承認はやり直しになり、新しい β版で'
+                        '確かめ直します。正式版が変わるのは、承認がそろった'
+                        'あとです。', size=12, color='#6b7280'))
+                    ex_btn = ft.FilledButton('最新版と合わせる',
+                                             on_click=execute,
+                                             bgcolor=NAVY, color='#ffffff')
+                    actions = [ft.TextButton('キャンセル', on_click=cancel),
+                               ex_btn]
                 t5_status.value = ''
                 page.show_dialog(ft.AlertDialog(
                     modal=True,
                     title=ft.Text('最新版との統合'),
                     content=ft.Column(body, tight=True, width=560,
                                       scroll=ft.ScrollMode.AUTO),
-                    actions=[
-                        ft.TextButton('キャンセル', on_click=cancel),
-                        ex_btn,
-                    ]))
+                    actions=actions))
                 restore()
                 page.update()
             run_bg(work)
