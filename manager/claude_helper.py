@@ -418,7 +418,7 @@ def generate_merge(hunks, policy_instruction):
     except anthropic.APIConnectionError:
         log.warning('Claude API に接続できませんでした')
         raise ClaudeError('Claude に接続できませんでした。ネットワーク接続を'
-                          '確認してから、もう一度「統合を実行」を押して'
+                          '確認してから、もう一度「最新版と合わせる」を押して'
                           'ください。', 'APIConnectionError')
     except anthropic.APIStatusError as e:
         log.warning('Claude API エラー: %s %s', e.status_code,
@@ -430,16 +430,17 @@ def generate_merge(hunks, policy_instruction):
         raise ClaudeError('Claude の呼び出しで予期しないエラーが起きました。',
                           '%s: %s' % (type(e).__name__, e))
     if response.stop_reason == 'refusal':
-        raise ClaudeError('Claude が統合を辞退しました。「自分の機能を優先」か'
-                          '「最新版を優先」を選んでください。',
+        raise ClaudeError('Claude が統合を辞退しました。この提出を取り下げ、'
+                          '最新版を取得してから自分の変更を入れ直した ZIP で'
+                          '出し直してください。',
                           'stop_reason=refusal')
     if response.stop_reason == 'max_tokens':
         # 尻切れの JSON は読めない。読もうとして例外にし、原因と違う
         # 案内を出していたのが #218 の失敗
         log.warning('統合の出力が長さの上限 (%d) で切れました',
                     MERGE_MAX_TOKENS)
-        raise ClaudeError('最新版と重なる変更が大きく、「両方の機能を残す」の'
-                          '組み合わせが最後まで終わりませんでした。',
+        raise ClaudeError('最新版と重なる変更が大きく、自動の組み合わせが'
+                          '最後まで終わりませんでした。',
                           'stop_reason=max_tokens',
                           too_large=True)
     text = next((b.text for b in response.content if b.type == 'text'),

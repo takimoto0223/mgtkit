@@ -1034,22 +1034,6 @@ class TestConflicts:
         finally:
             conflicts.abort(analysis)
 
-    def test_resolve_theirs(self, conflict_env):
-        analysis = conflicts.analyze('feature/x-1', {})
-        summary = conflicts.resolve(analysis, 'theirs', {})
-        assert '最新版を優先' in summary
-        content = run_git(['show', 'origin/feature/x-1:app.py'],
-                          cwd=conflict_env['workrepo'])
-        assert 'value = 3' in content
-
-    def test_resolve_ours(self, conflict_env):
-        analysis = conflicts.analyze('feature/x-1', {})
-        summary = conflicts.resolve(analysis, 'ours', {})
-        assert 'あなたの変更を優先' in summary
-        content = run_git(['show', 'origin/feature/x-1:app.py'],
-                          cwd=conflict_env['workrepo'])
-        assert 'value = 2' in content
-
     def test_analyze_gives_base_version_in_hunks(self, conflict_env):
         # diff3: 塊に分かれる前の元の版も入る (塊だけを渡すため)
         analysis = conflicts.analyze('feature/x-1', {})
@@ -1072,7 +1056,7 @@ class TestConflicts:
                                'resolved': 'value = 2\nlatest = 3\n'}]}
         monkeypatch.setattr(conflicts.claude_helper, 'generate_merge', fake)
         analysis = conflicts.analyze('feature/x-1', {})
-        summary = conflicts.resolve(analysis, 'both', {})
+        summary = conflicts.resolve(analysis, {})
         assert '統合' in summary
         # 渡すのは塊だけ (提出者・元の版・最新版)
         h, = seen['hunks']
@@ -1092,7 +1076,7 @@ class TestConflicts:
                             no_key)
         analysis = conflicts.analyze('feature/x-1', {})
         with pytest.raises(conflicts.ConflictError, match='API キー'):
-            conflicts.resolve(analysis, 'both', {})
+            conflicts.resolve(analysis, {})
         # merge は取り消されている (作業ツリーが衝突状態のまま残らない)
         status = run_git(['status', '--porcelain'],
                          cwd=conflict_env['workrepo'])
@@ -1109,7 +1093,7 @@ class TestConflicts:
         monkeypatch.setattr(conflicts.claude_helper, 'generate_merge', cut)
         analysis = conflicts.analyze('feature/x-1', {})
         with pytest.raises(conflicts.ConflictError) as e:
-            conflicts.resolve(analysis, 'both', {})
+            conflicts.resolve(analysis, {})
         assert 'API キー' not in str(e.value)
         assert '取り下げ' in str(e.value)
 
@@ -1122,8 +1106,9 @@ class TestConflicts:
             lambda *a: pytest.fail('Claude を呼んではいけない'))
         analysis = conflicts.analyze('feature/x-1', {})
         assert '大きさを超えて' in analysis['both_blocked']
+        assert analysis['explanation'] == ''      # 説明の生成も呼ばない
         with pytest.raises(conflicts.ConflictError, match='取り下げ'):
-            conflicts.resolve(analysis, 'both', {})
+            conflicts.resolve(analysis, {})
 
     @pytest.mark.parametrize('reply, words', [
         ({'summary': '', 'hunks': []}, '抜けて'),
@@ -1140,74 +1125,29 @@ class TestConflicts:
                             lambda hunks, policy: reply)
         analysis = conflicts.analyze('feature/x-1', {})
         with pytest.raises(conflicts.ConflictError, match=words):
-            conflicts.resolve(analysis, 'both', {})
+            conflicts.resolve(analysis, {})
         content = run_git(['show', 'origin/feature/x-1:app.py'],
                           cwd=conflict_env['workrepo'])
         assert content.startswith('value = 2  #')   # 提出は元のまま
 
 
-class TestMergeFacts:
-    """方針ごとの図の材料 (conflicts.merge_facts)."""
+def test_merge_dialog_has_no_policy_choice():
+    """統合は 1 本道 (方針の選択肢・丸ごと片方の版にする処理を置かない).
 
-    def test_facts_of_simple_conflict(self, conflict_env):
-        analysis = conflicts.analyze('feature/x-1', {})
-        try:
-            f = analysis['facts']
-            assert f['main_hits'] == ['main advance']
-            assert f['main_other'] == 0
-            assert f['hunks'] == 1
-            assert f['places'] == [('app.py', 1, [])]
-            assert 'app.py' in f['mine_files']     # 入る / 入らないの表の材料
-            assert 'app.py' in f['main_files']
-            assert f['base_tag']          # タグが無ければ元の版の短い番号
-        finally:
-            conflicts.abort(analysis)
-
-    def test_short_title_puts_number_first(self):
-        assert conflicts._short_title('RC柱の修正 (#215)') == '#215 RC柱の修正'
-        assert conflicts._short_title('題だけ') == '題だけ'
-
-
-def test_ours_takes_the_whole_file(tmp_path, monkeypatch):
-    """「自分の機能を優先」は重なるファイルを丸ごと提出者の版にする.
-
-    重ならない所の最新版の変更も消える (現状の動作を固定する。統合
-    ダイアログの図と説明はこの動作どおりに描く)。
+    「あなたの機能を優先」は最新版の検定の直し (#215 など) を巻き戻せて
+    しまうのでやめた (2026-12)。合わせられないときは出し直しの案内だけ。
     """
-    origin = tmp_path / 'origin.git'
-    _git(['init', '--bare', '-b', 'main', str(origin)], cwd=tmp_path)
-    seed = tmp_path / 'seed'
-    seed.mkdir()
-    _git(['init', '-b', 'main', '.'], cwd=seed)
-    lines = ['a = 1\n'] + ['# pad\n'] * 10 + ['b = 1\n']
-    (seed / 'm.py').write_text(''.join(lines))
-    _git(['add', '-A'], cwd=seed)
-    _git(['-c', 'user.name=t', '-c', 'user.email=t@e.com',
-          'commit', '-m', 'base'], cwd=seed)
-    _git(['checkout', '-b', 'feature/x-1'], cwd=seed)
-    (seed / 'm.py').write_text(''.join(['a = 2\n'] + lines[1:]))
-    _git(['-c', 'user.name=t', '-c', 'user.email=t@e.com',
-          'commit', '-am', 'feature'], cwd=seed)
-    _git(['checkout', 'main'], cwd=seed)
-    (seed / 'm.py').write_text(''.join(['a = 3\n'] + lines[1:-1]
-                                       + ['b = 3\n']))
-    _git(['-c', 'user.name=t', '-c', 'user.email=t@e.com',
-          'commit', '-am', 'main advance'], cwd=seed)
-    _git(['remote', 'add', 'origin', str(origin)], cwd=seed)
-    _git(['push', 'origin', 'main', 'feature/x-1'], cwd=seed)
-    workrepo = tmp_path / 'workrepo'
-    _git(['clone', str(origin), str(workrepo)], cwd=tmp_path)
-    monkeypatch.setattr(conflicts, 'ensure_work_repo',
-                        lambda slug, d: str(workrepo))
-    monkeypatch.setattr(conflicts.ghcli, 'run_gh',
-                        lambda args, timeout=60: 'resolver\n')
-    monkeypatch.setattr(conflicts.claude_helper,
-                        'generate_conflict_explanation', lambda f: '説明')
-    analysis = conflicts.analyze('feature/x-1', {})
-    conflicts.resolve(analysis, 'ours', {})
-    content = run_git(['show', 'origin/feature/x-1:m.py'], cwd=str(workrepo))
-    assert content.startswith('a = 2\n')
-    assert content.endswith('b = 1\n')      # 重ならない b = 3 も消える
+    import inspect
+    with open(os.path.join(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))), 'main.py'), encoding='utf-8') as f:
+        src = f.read()
+    body = src[src.index('def on_resolve_conflict'):
+               src.index('def _days_until_cleanup')]
+    assert 'RadioGroup' not in body and '最新版と合わせる' in body
+    assert 'policy' not in inspect.signature(conflicts.resolve).parameters
+    assert '--ours' not in inspect.getsource(conflicts)
+    assert '優先' not in conflicts.TOO_LARGE_GUIDE
+    assert '取り下げ' in conflicts.TOO_LARGE_GUIDE
 
 
 class TestConflictAfterKilledCheckout:
