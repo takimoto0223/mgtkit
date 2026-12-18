@@ -877,6 +877,13 @@ class TestClaudeHelperStrict:
         assert err.needs_key
         assert not claude_helper._status_error(403).needs_key
         assert '管理者' in str(claude_helper._status_error(400))
+        # 残高不足も 400 で返るが、本人のキーの問題なので管理者へは回さない
+        low = claude_helper._status_error(
+            400, again='統合し直して',
+            api_message='Your credit balance is too low to access the '
+                        'Anthropic API. Please go to Plans & Billing ...')
+        assert '残高' in str(low) and '管理者' not in str(low)
+        assert '統合し直して' in str(low)
         assert '待って' in str(claude_helper._status_error(500))
 
 
