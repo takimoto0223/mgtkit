@@ -765,6 +765,71 @@ def mgtopen_group(filename):
 
 
 # ---------------------------------------------------------------------------
+# テーパー断面グループ (*TS-GROUP)。MATLAB原典には無い読み込み
+# ---------------------------------------------------------------------------
+
+def mgtopen_tsgroup(filename):
+    """mgtファイルよりテーパー断面グループ(*TS-GROUP)を取得する．
+
+    MIDASのテーパー断面グループは、グループに属する一続きの要素列の
+    先頭のi端から末尾のj端までで1本のテーパー (断面のi端寸法→j端寸法)
+    を作る。グループに入っていないテーパー断面の要素は、要素1本で
+    i端寸法→j端寸法のテーパーになる。
+
+    書式: NAME, ELEM_LIST, ZVAR, ZEXP, ZFROM, ZDIST, YVAR, YEXP, YFROM, YDIST, iSCM
+    ELEM_LIST は番号の小さい順の集合 ('11 975to983' 等) で、部材に沿った
+    並び順ではない (並びは節点のつながりから求める)。
+
+    戻り値: list of dict
+      {'name': グループ名, 'elements': 要素番号の1次元ndarray (mgtの記載順),
+       'zvar': せい方向の変化 ('LINEAR'等), 'yvar': 幅方向の変化}
+    *TS-GROUPが無い場合は空list。
+    """
+    lines = _lines(filename)
+    start = -1
+    for i, tline in enumerate(lines):
+        if tline.lstrip().startswith('*TS-GROUP'):
+            start = i + 1
+            break
+    if start == -1:
+        return []
+
+    groups = []
+    pos = start
+    while pos < len(lines):
+        tline = lines[pos]
+        pos += 1
+        t = tline.strip()
+        if t.startswith('*'):
+            break
+        if t == '' or t.startswith(';'):
+            continue
+        tline, pos, _ = _join_continuation(lines, pos, tline)
+        qname, qrest = _split_quoted_head(tline)
+        if qname is not None:
+            name = qname
+            parts = qrest.split(',')
+        else:
+            parts = tline.split(',')
+            name = parts[0]
+            parts = parts[1:]
+        parts = [_deblank(x).strip() for x in parts]
+        if len(parts) < 1:
+            continue
+        elems = np.array([], dtype=float)
+        for tok in parts[0].split():
+            elems = np.concatenate([elems, get_byto(tok)])
+        elems = elems[~np.isnan(elems)]
+        groups.append({
+            'name': name.strip(),
+            'elements': elems,
+            'zvar': parts[1].upper() if len(parts) > 1 else '',
+            'yvar': parts[5].upper() if len(parts) > 5 else '',
+        })
+    return groups
+
+
+# ---------------------------------------------------------------------------
 # mgtopen_beam.m
 # ---------------------------------------------------------------------------
 

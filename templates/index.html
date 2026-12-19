@@ -93,6 +93,24 @@
   pre.detailtext { background: #f8f9fb; border: 1px solid #dde; padding: 8px;
                    font-size: 12px; overflow: auto; max-height: 400px;
                    white-space: pre-wrap; }
+  /* 検定表の検定比クリック → そのケースの検定詳細文 (別枠) */
+  td.rclick { cursor: pointer; }
+  td.rclick:hover { outline: 2px solid #2b6cb0; outline-offset: -2px; }
+  #cdet_dlg { position: fixed; inset: 0; background: rgba(30,40,55,.45);
+              display: none; z-index: 90; align-items: center;
+              justify-content: center; }
+  #cdet_dlg.show { display: flex; }
+  #cdet_box { background: #fff; border-radius: 6px; width: min(920px, 94vw);
+              max-height: 88vh; display: flex; flex-direction: column;
+              box-shadow: 0 6px 28px rgba(0,0,0,.3); }
+  #cdet_head { display: flex; align-items: center; gap: 8px;
+               padding: 8px 12px; border-bottom: 1px solid #ccd; }
+  #cdet_title { flex: 1; font-weight: bold; color: #2b4a6f; font-size: 13px;
+                padding: 2px 6px; border-radius: 3px; }
+  #cdet_title.ng { background: #f6c8c4; color: #7a1c12; }
+  #cdet_title.warn { background: #fbe9b8; color: #5c4a08; }
+  #cdet_body { margin: 0; padding: 10px 14px; overflow: auto; flex: 1;
+               font-size: 12px; white-space: pre-wrap; background: #f8f9fb; }
   .cell-ele { display: block; font-size: 10px; color: #667; }
   .dl { margin-left: 10px; font-size: 12px; }
   .hint { color: #778; font-size: 12px; }
@@ -1043,6 +1061,14 @@
 
 </main>
 <div id="overlay"><div class="spinner"></div><p>実行中...</p></div>
+<div id="cdet_dlg" onclick="if (event.target === this) cellTextClose()">
+  <div id="cdet_box">
+    <div id="cdet_head"><span id="cdet_title"></span>
+      <button class="sub" onclick="cellTextCopy(this)">コピー</button>
+      <button class="sub" onclick="cellTextClose()">閉じる</button></div>
+    <pre id="cdet_body"></pre>
+  </div>
+</div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>

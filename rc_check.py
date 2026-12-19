@@ -83,6 +83,16 @@ RCSR_NMZ_FIX = {'hit': False}
 # (_nm_legacy() が True) のときは、原典どおり常に1行目(i端)の値を使う。
 RCBEAM_STRP_IMJ = {'hit': False}
 
+# ユーザー承認による原典(MATLAB)からの変更 2026-12-08:
+# テーパー断面グループ (MIDAS *TS-GROUP) に入っている RC梁 (テーパー中実角) は、
+# 配筋の i端・中央・j端 を「グループ全長 L の 0〜L/4・L/4〜3L/4・3L/4〜L」の
+# ゾーンで検定点ごとに選ぶ (主筋・あばら筋とも。境界ちょうどは端部の配筋)。
+# 「部材長の扱い」の設定 (ij_select / ij_reverse) によらない。行の決め方は
+# ratio_pipeline.taper_group_rebar_rows。グループに入っていない梁は従来どおり。
+# 配筋が行ごとに違う断面をこの規則で検定したときは注記を出す
+# ('hit' は検証用の目印)。
+RCBEAM_TAPER_ZONE = {'hit': False}
+
 
 def _warn(msg):
     """規定チェック等の注記print (対象断面の符号・番号を付記)."""
@@ -344,6 +354,20 @@ def E_RC_AIJ(Fc):
 # ===========================================================================
 
 # ---------------------------------------------------------------------------
+# RC壁 (配筋の無いRC断面) の 3列・4列配筋
+# (ユーザー承認による原典(MATLAB)からの拡張 2026-12-08: RCW_ROWS)
+# ---------------------------------------------------------------------------
+# 原典・画面はシングル (1列)・ダブル (2列) まで。壁厚方向の列数 sd を 3・4 まで
+# 入力できるようにした。縦筋・横筋とも列数ぶん入っているものとして
+#   面内曲げ・軸方向の許容耐力 : 縦筋の本数が列数ぶん増える (式は原典のまま)
+#   面外曲げ                   : 列を壁厚方向に等間隔に置く (_rcw_rows_by)。
+#                                4列のときは内側の列の位置 (壁面から鉄筋中心
+#                                まで) を指定できる (2段配筋のように外側へ
+#                                寄せる場合。RCWcolumns の 14 列目、0=等間隔)
+#   せん断                     : 横筋の本数を列数ぶんにする (原典は 2 本固定)
+# とする。ダブル (2列) の結果は変わらない。
+#
+# ---------------------------------------------------------------------------
 # RC壁 (配筋の無いRC断面) のシングル配筋の修正
 # (ユーザー承認による原典バグ修正 2026-12-08: RCW_SINGLE)
 # ---------------------------------------------------------------------------
@@ -362,15 +386,39 @@ def _rcw_single_fix(sd):
     return int(round(float(sd))) == 1 and not _nm_legacy()
 
 
-def _rcw_rows_by(sd, t):
+def _rcw_rows_by(sd, t, HOOP, di_main, row_pos=0.0):
     """面外曲げで使う、壁厚方向の縦筋の列の位置 (圧縮縁から。mm).
 
     None なら原典どおり (ダブル、および 2026年12月までの計算のシングル)。
-    シングル (1列): 壁厚の中心 (RCW_SINGLE)
+    シングル (1列): 壁厚の中心 (RCW_SINGLE)。
+    3列・4列 (RCW_ROWS): 外側の列は原典と同じ位置 (かぶり+横筋の最外径+
+    縦筋の最外径/2)、内側の列はその間を等間隔 (3列: 壁厚の中心、4列: 3等分点)。
+    row_pos: 4列のときの内側の列の位置 (壁面から鉄筋中心まで mm)。0 なら等間隔
     """
     if _rcw_single_fix(sd):
         return np.array([float(t) / 2.0])
-    return None
+    sd = int(round(float(sd)))
+    if sd < 3:
+        return None
+    HOOP = np.asarray(HOOP, dtype=float).ravel()
+    dc = HOOP[5] + outf_steelbar_JIS(HOOP[0]) + outf_steelbar_JIS(di_main) * 0.5
+    if t - 2 * dc <= 0:
+        raise ValueError('RC壁の%d列配筋が壁厚 %gmm に納まりません' % (sd, t))
+    row_pos = float(row_pos or 0)
+    if sd == 4 and row_pos > 0:
+        if not (dc < row_pos < t / 2):
+            raise ValueError(
+                'RC壁の4列配筋の内側の列の位置 (壁面から%gmm) は、外側の列 '
+                '(壁面から%.0fmm) より内側、壁厚の中心 (%gmm) より手前にして'
+                'ください' % (row_pos, dc, t / 2))
+        by = np.array([dc, row_pos, t - row_pos, t - dc])
+    else:
+        by = np.linspace(dc, t - dc, sd)
+    gap = float(np.min(np.diff(by)))
+    if gap < max(2.5 * di_main, di_main + 25 * 1.25):
+        _warn('壁厚 %gmm に対して縦筋 %d 列の間隔が %.0fmm しかありません'
+              '（鉄筋のあき不足の可能性）' % (t, sd, gap))
+    return by
 
 
 def _bend_inner_radius(di, SD):
@@ -433,8 +481,8 @@ def SA_RW4_HMD(Nd, Form, steelbar, HOOP, Fc, timecase,
     """msrc/structural_function/RC/RC_section_analysis/wall/SA_RW4_HMD.m の逐語移植.
 
     by_rows: 鉄筋の位置 (圧縮縁から) を直接指定する (面外曲げ用。シングル配筋の
-             修正 RCW_SINGLE)。None なら原典どおり本数から決める。
-             端部補強筋なし (steelbar[0]==1) のときだけ使う
+             修正 RCW_SINGLE と、3列・4列配筋 RCW_ROWS)。None なら原典どおり
+             本数から決める。端部補強筋なし (steelbar[0]==1) のときだけ使う
     戻り値: (M_AL, maxN)  maxNは長さ2のndarray (MATLABの maxN(1),maxN(2))
     """
     Form = np.asarray(Form, dtype=float).ravel()
@@ -507,7 +555,7 @@ def SA_RW4_HMD(Nd, Form, steelbar, HOOP, Fc, timecase,
             # display('壁長さ短すぎ要チェック')
             # stop
         if by_rows is not None:
-            # 列の位置を直接指定 (RCW_SINGLE)
+            # 列の位置を直接指定 (RCW_SINGLE / RCW_ROWS)
             by = np.asarray(by_rows, dtype=float).ravel()
         cy = _mcolon(dy / 2, dy, D - dy / 2)
 
@@ -727,9 +775,9 @@ def SA_RW4Qratio(Form, L, steelbar, HOOP, Fc, stress, timecase, QL, qup_wall, RC
                  h_di_alt=0.0, n_rows=2):
     """msrc/structural_function/RC/RC_section_analysis/wall/SA_RW4Qratio.m の逐語移植.
 
-    n_rows: 壁厚方向の配筋の列数。1 (シングル) のときは横筋を 1 本で数える
-            (原典バグ修正: RCW_SINGLE。2026年12月までの計算のときは原典どおり
-            2 本)。既定の 2 は原典どおり 2 本
+    n_rows: 壁厚方向の配筋の列数。横筋の本数を列数ぶんにする (3 以上は原典に
+            無い拡張: RCW_ROWS。1 は原典バグ修正: RCW_SINGLE。2026年12月までの
+            計算のときは原典どおり 2 本)。既定の 2 は原典どおり 2 本
     戻り値: (ratio_Q, ALW_Q, Qs1)  ratio_Qは(n,2)のndarray（MATLABと同次元）
     """
     Form = np.atleast_2d(np.asarray(Form, dtype=float))
@@ -764,7 +812,10 @@ def SA_RW4Qratio(Form, L, steelbar, HOOP, Fc, stress, timecase, QL, qup_wall, RC
         aw = Area_steelbar(di_support, 1) + Area_steelbar(h_di_alt, 1)
     else:
         aw = Area_steelbar(di_support, 2)  # Fyせん断補強筋本数
-    if n_rows is not None and _rcw_single_fix(n_rows):
+    if n_rows is not None and float(n_rows) >= 3:
+        # 3列・4列配筋: 横筋も列数ぶん (原典に無い拡張: RCW_ROWS)
+        aw = aw / 2.0 * float(n_rows)
+    elif n_rows is not None and _rcw_single_fix(n_rows):
         # シングル配筋: 横筋は 1 本 (原典バグ修正: RCW_SINGLE。原典は配筋の
         # 列数によらず 2 本固定。交互配筋のときは 2 径の平均 1 本ぶん)
         aw = aw / 2.0
@@ -865,7 +916,7 @@ def _rcbeam_strp_rows(strp, ij_select, ij_reverse):
 
 
 def _rcbeam_strp(rcb2, ij_select, ij_reverse, SD, beam_cover, col=14,
-                 kind='RC梁'):
+                 kind='RC梁', rows=None):
     """梁のあばら筋を検定点ごとに並べた HOOP (3x5) を作る (RC・RM・PC梁共用).
 
     ユーザー承認による原典(MATLAB)からの変更 2026-12-08 (RCBEAM_STRP_IMJ)。
@@ -873,6 +924,9 @@ def _rcbeam_strp(rcb2, ij_select, ij_reverse, SD, beam_cover, col=14,
     col: rcb2 のあばら筋径の列 (0始まり)。続く2列がピッチ・本数。
          RC梁は17列書式の 14、RM梁・PC梁は旧13列書式の 10。
     kind: 注記に出す部材の呼び名。
+    rows: 検定点ごとに使う配筋行 (0始まり3個) を直接指定する。指定したときは
+          ij_select / ij_reverse を使わない (テーパー断面グループの梁の
+          L/4 ゾーン。RCBEAM_TAPER_ZONE)。
     径 (ウルボンは読み替え済み) と SD は原典どおり配筋データの1行目から取る。
     中央・j端の行にあばら筋の入力が無い (ピッチまたは本数が0) ときは、
     従来どおり i端の値で検定し、注記を出す。
@@ -897,7 +951,8 @@ def _rcbeam_strp(rcb2, ij_select, ij_reverse, SD, beam_cover, col=14,
               '原典は常にi端の値)'
               % (kind, strp[0, 1], strp[0, 0], strp[1, 1], strp[1, 0],
                  strp[2, 1], strp[2, 0]))
-    rows = _rcbeam_strp_rows(strp, ij_select, ij_reverse)
+    if rows is None:
+        rows = _rcbeam_strp_rows(strp, ij_select, ij_reverse)
     return np.array([[rcb2[0, col], strp[r, 0], strp[r, 1], SD, beam_cover]
                      for r in rows], dtype=float)
 
@@ -1493,6 +1548,114 @@ def get_RC_slender(a):
 
 
 # ---------------------------------------------------------------------------
+# RC柱の軸鉄筋 (SS7 の「芯鉄筋」) の考慮。MATLAB原典には無い処理
+# ユーザー承認による原典(MATLAB)からの変更 2026-12-08 (RC_COLUMN_CORE)
+# ---------------------------------------------------------------------------
+# 主筋の内側にもう一回り入れる軸鉄筋を、矩形柱 (中実角・テーパー中実角) の
+# 許容曲げ (N–M関係) と軸方向の許容耐力に考慮する。考慮の仕方は SS7 計算編
+# (1.3 表1.2 芯鉄筋の考慮、6.10.2 RC柱の断面算定) に合わせる:
+#   ・N–M関係には、軸鉄筋を位置どおりの鉄筋層として足す
+#   ・軸方向の許容耐力 (圧縮・引張) は 主筋＋軸鉄筋 の全断面積で求める
+#   ・主筋と材料 (径による許容応力度の違いを含む) が違うときは、小さい方の
+#     許容応力度を全部の鉄筋に使う
+#   ・せん断 (帯筋・引張鉄筋比) には考慮しない
+# 入力は断面ごとに [本数X, 本数Y, 径D, 鋼種SD, 位置] の5つ。
+#   本数X・本数Y: 主筋と同じ数え方で、1辺あたりの本数 (隅は共有)。
+#                 全本数 = 2×(本数X＋本数Y)−4
+#     本数X = 部材座標 y軸まわりの曲げ (My。せい＝断面寸法1つ目の方向の曲げ)
+#             で引張縁・圧縮縁に並ぶ本数。主筋の「幅方向本数」と同じ向き
+#     本数Y = 部材座標 z軸まわりの曲げ (Mz) で縁に並ぶ本数。主筋の
+#             「せい方向本数 (列本数)」と同じ向き
+#     (MIDAS の柱は β角=0 のとき断面のせいが全体X方向を向くので、そのとき
+#      SS7 の「X方向の本数・Y方向の本数」と一致する。柱の向きは見ていない)
+#   位置: 柱面から軸鉄筋の中心までの距離 [mm]。X・Y共通
+# 設定は実行ごとに ratio_pipeline.run_steel_check が set_rc_column_core で
+# 入れ直す (何も指定しなければ空 = 従来と同じ結果)。
+RC_COLUMN_CORE = {}
+
+
+def set_rc_column_core(core=None):
+    """RC柱の軸鉄筋の設定を入れ直す.
+
+    core: {断面番号: [本数X, 本数Y, 径D, 鋼種SD, 位置mm]} または None (なし)
+    """
+    RC_COLUMN_CORE.clear()
+    for sec_no, v in (core or {}).items():
+        v = [float(x) for x in np.asarray(v, dtype=float).ravel()]
+        if len(v) != 5:
+            raise ValueError('RC柱の軸鉄筋(断面%s)の指定は [本数X, 本数Y, 径, '
+                             '鋼種, 位置] の5つです' % sec_no)
+        nx, ny, di, sd, pos = v
+        if nx < 2 or ny < 2 or nx != int(nx) or ny != int(ny):
+            raise ValueError('RC柱の軸鉄筋(断面%s)の本数X・本数Yは2以上の整数で'
+                             '入力してください (X=%g, Y=%g)' % (sec_no, nx, ny))
+        if not (pos > 0):
+            raise ValueError('RC柱の軸鉄筋(断面%s)の位置は正の数値で入力して'
+                             'ください (%g)' % (sec_no, pos))
+        Area_steelbar(di, 1)             # 径の確認 (無い径は ValueError)
+        ALST_steelbar_KJ([di, sd])       # 径と鋼種の組合せの確認
+        RC_COLUMN_CORE[int(float(sec_no))] = (nx, ny, di, sd, pos)
+
+
+def _rc4_core(section_no):
+    """断面番号の軸鉄筋の設定 (本数X, 本数Y, 径, 鋼種, 位置) 。無ければ None."""
+    if not RC_COLUMN_CORE:
+        return None
+    return RC_COLUMN_CORE.get(int(float(section_no)))
+
+
+def _rc4_core_dir(core, axis):
+    """軸鉄筋の設定を、曲げの向きごとの (層数, 縁の層の本数, 径, 鋼種, 位置) に直す.
+
+    axis='y': My (せい方向の曲げ) → 縁の層 = 本数X、層数 = 本数Y
+    axis='z': Mz (幅方向の曲げ)   → 縁の層 = 本数Y、層数 = 本数X
+    core が None なら None。
+    """
+    if core is None:
+        return None
+    nx, ny, di, sd, pos = core
+    if axis == 'y':
+        return (ny, nx, di, sd, pos)
+    return (nx, ny, di, sd, pos)
+
+
+def _rc4_core_num(core):
+    """軸鉄筋の全本数 = 2×(本数X＋本数Y)−4."""
+    return 2 * (core[0] + core[1]) - 4
+
+
+def _rc4_core_note(core, section_no):
+    """軸鉄筋を考慮して検定したことの注記 (断面ごとに毎回同文)."""
+    _warn('注記: RC柱(断面%g)は軸鉄筋を考慮して検定しています (X %g本・Y %g本'
+          '＝全%g本-D%g SD%g、柱面から%gmm。ユーザー承認による原典(MATLAB)'
+          'からの変更 2026-12-08。許容曲げと軸方向の許容耐力に考慮、せん断'
+          'には考慮しない)'
+          % (float(section_no), core[0], core[1], _rc4_core_num(core),
+             core[2], core[3], core[4]))
+
+
+def _rc4_core_text(core, SD_main, di_main):
+    """検定詳細に出す軸鉄筋の行 (list of str)。core が None なら空."""
+    if core is None:
+        return []
+    nx, ny, di, sd, pos = core
+    lines = ['軸鉄筋　：' + _num2str(_rc4_core_num(core)) + '-D' + _num2str(di)
+             + '　(X方向' + _num2str(nx) + '本・Y方向' + _num2str(ny)
+             + '本、隅は共有)　SD' + _num2str(sd)
+             + '　柱面から鉄筋中心まで' + _num2str(pos) + '[mm]']
+    lines.append('　軸鉄筋は許容曲げ(N-M関係)と軸方向の許容耐力に考慮し、'
+                 'せん断には考慮しない')
+    fa = ALST_steelbar_KJ([di_main, SD_main])
+    fb = ALST_steelbar_KJ([di, sd])
+    if not np.array_equal(fa[:, 0], fb[:, 0]):
+        fm = np.minimum(fa[:, 0], fb[:, 0])
+        lines.append('　主筋と軸鉄筋で許容応力度が違うため、小さい方を全部の'
+                     '鉄筋に使う　：長期' + _num2str(fm[0]) + '　短期'
+                     + _num2str(fm[1]) + '[N/mm2]')
+    return lines
+
+
+# ---------------------------------------------------------------------------
 # RC柱 (矩形) の許容曲げ (N–M関係) の計算の修正。原典バグ修正
 # ユーザー承認による原典(MATLAB)からの変更 2026-12-08 (RC4_NM_FIX)
 # ---------------------------------------------------------------------------
@@ -1591,9 +1754,12 @@ def _nm_plane_NM(by, ai, xn, b, D, n, fc, ft):
     return Ny, M_AL
 
 
-def _SA_RC4_HMD_core(Nd, Form, steelbar, HOOP, Fc, timecase, by):
+def _SA_RC4_HMD_core(Nd, Form, steelbar, HOOP, Fc, timecase, by, core=None):
     """SA_RC4_HMD.m / SA_RC4_HMD_yose.m 共通部 (byの組立てのみ両者で異なる).
 
+    core: 軸鉄筋 (層数, 縁の層の本数, 径D, 鋼種SD, 柱面からの位置mm)。
+          None なら原典どおり (ユーザー承認による原典からの変更 2026-12-08:
+          RC_COLUMN_CORE)
     戻り値: (M_AL, maxN)  maxNは長さ2のndarray
     """
     Form = np.asarray(Form, dtype=float).ravel()
@@ -1643,6 +1809,32 @@ def _SA_RC4_HMD_core(Nd, Form, steelbar, HOOP, Fc, timecase, by):
     maxN[0] = min((Form[0] * Form[1] + (n - 1) * num * a) * f_c[timecase2 - 1, 0],
                   ((Form[0] * Form[1] - num * a) / n + num * a) * (rfc[timecase2 - 1, 0]))
     maxN[1] = num * a * rfc[timecase2 - 1, 0]
+
+    if core is not None:
+        # 軸鉄筋の考慮 (ユーザー承認による原典からの変更 2026-12-08:
+        # RC_COLUMN_CORE)。SS7 計算編 6.10.2 に合わせる
+        ncl, nce, di_core, SD_core, pos_core = [float(v) for v in core]
+        if not (0 < pos_core and 2 * pos_core < D):
+            raise ValueError(
+                'RC柱の軸鉄筋の位置が断面に納まりません: 柱面から%gmm '
+                '(その方向の柱寸法%gmm)' % (pos_core, D))
+        a_core = Area_steelbar(di_core, 1)
+        # 鉄筋層: 縁の2層に「縁の層の本数」、その間は2本ずつを等間隔
+        # (主筋の by・ai の作り方と同じ)
+        by_core = np.linspace(pos_core, D - pos_core, int(ncl))
+        ai_core = 2 * a_core + np.zeros(int(ncl))
+        ai_core[0] = nce * a_core
+        ai_core[int(ncl) - 1] = nce * a_core
+        by = np.concatenate([np.asarray(by, dtype=float).ravel(), by_core])
+        ai = np.concatenate([ai, ai_core])
+        # 主筋と許容応力度が違うときは小さい方を全部の鉄筋に使う
+        rfc_core = ALST_steelbar_KJ([di_core, SD_core])
+        ft = min(ft, rfc_core[timecase2 - 1, 0])
+        # 軸方向の許容耐力: 主筋＋軸鉄筋の全断面積
+        ag = num * a + (2 * (ncl + nce) - 4) * a_core
+        maxN[0] = min((Form[0] * Form[1] + (n - 1) * ag) * f_c[timecase2 - 1, 0],
+                      ((Form[0] * Form[1] - ag) / n + ag) * ft)
+        maxN[1] = ag * ft
 
     _legacy = _nm_legacy()
 
@@ -1710,9 +1902,12 @@ def _rc4_dc(steelbar, HOOP):
     return cover_depth + outf_steelbar_JIS(di_support) + outf_steelbar_JIS(di_main) * 0.5
 
 
-def SA_RC4_HMD(Nd, Form, steelbar, HOOP, Fc, timecase):
+def SA_RC4_HMD(Nd, Form, steelbar, HOOP, Fc, timecase, core=None):
     """SA_RC4_HMD.m の逐語移植 (RC柱 中実角のNM許容曲げ).
 
+    core: 軸鉄筋 (層数, 縁の層の本数, 径D, 鋼種SD, 柱面からの位置mm)。
+          _rc4_core_dir で曲げの向きに直したもの。None なら原典どおり
+          (ユーザー承認による原典からの変更 2026-12-08: RC_COLUMN_CORE)
     戻り値: (M_AL, maxN)
     """
     Form = np.asarray(Form, dtype=float).ravel()
@@ -1720,7 +1915,8 @@ def SA_RC4_HMD(Nd, Form, steelbar, HOOP, Fc, timecase):
     D = Form[1]
     dc = _rc4_dc(steelbar, HOOP)
     by = _mcolon(dc, (D - 2 * dc) / (steelbar[3] - 1), D - dc)
-    return _SA_RC4_HMD_core(Nd, Form, steelbar, HOOP, Fc, timecase, by)
+    return _SA_RC4_HMD_core(Nd, Form, steelbar, HOOP, Fc, timecase, by,
+                            core=core)
 
 
 _YOSE_NOTED = set()
@@ -2186,7 +2382,7 @@ def SA_RCSR_Qratio(Form, L, steelbar, HOOP, Fc, stress, timecase, QL,
 def SA_RW4_HMD_text(ele_length, steelbar_y, steelbar_z, HOOP, Fc, stress, timecase,
                     QL, ele_no, section_no, qup_wall, reduction, LOAS_CASE_NAME, Form_Q, WL_ef,
                     sectionsize, RCQ, section_name, walldesign_index, v_pitch, v_num, method_rcw=None,
-                    v_di_alt=0.0, h_di_alt=0.0):
+                    v_di_alt=0.0, h_di_alt=0.0, row_pos=0.0):
     """SA_RW4_HMD_text.m の逐語移植
     RC壁の断面算定詳細のテキスト出力
     軸力(N)＋曲げ(MM)，せん断(Q)に対する断面算定
@@ -2206,7 +2402,9 @@ def SA_RW4_HMD_text(ele_length, steelbar_y, steelbar_z, HOOP, Fc, stress, timeca
             e[ie - 1] = abs(S[ie - 1, 3]) / S[ie - 1, 0] * 1000
         M_AL[ie - 1, 0] = SA_RW4_HMD(S[ie - 1, 0], Form_y, steelbar_y, HOOP, Fc, timecase,
                                      v_di_alt=v_di_alt,
-                                     by_rows=_rcw_rows_by(v_num, sectionsize[0]))[0]
+                                     by_rows=_rcw_rows_by(v_num, sectionsize[0], HOOP,
+                                                          np.asarray(steelbar_y, dtype=float).ravel()[2],
+                                                          row_pos))[0]
         if e[ie - 1] == 0:
             if S[ie - 1, 0] > 0:  # 圧縮
                 ratio_output[ie - 1, 0] = abs(S[ie - 1, 3]) * 10 ** 6 / abs(M_AL[ie - 1, 0])
@@ -2308,6 +2506,8 @@ def SA_RW4_HMD_text(ele_length, steelbar_y, steelbar_z, HOOP, Fc, stress, timeca
         pass
     elif (nh - 1) * 2 + (nv - 1) * 2 == num:
         pass
+    elif nh >= 3 and nh * nv == num:
+        pass  # 3列・4列配筋 (列数×壁長さ方向の本数。原典に無い拡張: RCW_ROWS)
     else:
         raise ValueError('配筋情報ミス')
     a = Area_steelbar(di_main, 1)
@@ -2352,6 +2552,13 @@ def SA_RW4_HMD_text(ele_length, steelbar_y, steelbar_z, HOOP, Fc, stress, timeca
             text.append('縦筋合計(縦筋配筋)：' + _num2str(num) + '-D' + _num2str(di_main) + '(' + _num2str(v_num) + '-D' + _num2str(di_main) + '@' + _num2str(v_pitch) + ')　　横筋　：' + _num2str(v_num) + '-D' + _num2str(di_support) + '@' + _num2str(pitch))
         elif method_rcw == 3:
             text.append('縦端部補強筋両側合計：' + _num2str(nsp) + '-D' + _num2str(di_sp) + '　縦筋 :' + _num2str(v_num) + '-D' + _num2str(di_main) + _v_alt + '@' + _num2str(v_pitch) + '　横筋　：' + _num2str(v_num) + '-D' + _num2str(di_support) + _h_alt + '@' + _num2str(pitch))
+
+    if v_num >= 3:
+        # 原典に無い拡張: RCW_ROWS
+        if v_num == 4 and row_pos > 0:
+            text.append('壁厚方向の配筋　：縦筋・横筋とも4列（内側の列は壁面から' + _num2str(row_pos) + 'mm）')
+        else:
+            text.append('壁厚方向の配筋　：縦筋・横筋とも' + _num2str(v_num) + '列（壁厚方向に等間隔）')
 
     if not _nm_legacy() and not (walldesign_index == 2 and method_rcw == 1):
         # RCW_ENDPOS: 面内曲げで使う、壁端から 1 本目の縦筋までの距離
@@ -2920,11 +3127,17 @@ def SA_RCbeamratio_text(Form, ele_length, steelbar_u, steelbar_d, STRP, Fc, stre
 def SA_RC4columnratioHMD_text(Form_y, Form_z, ele_length, steelbar_y,
                               steelbar_z, HOOP, Fc, stress, timecase, QL,
                               ele_no, section_no, qup_column, up_column,
-                              LOAS_CASE_NAME, RCQ, up_slender, section_name):
+                              LOAS_CASE_NAME, RCQ, up_slender, section_name,
+                              core=None):
     """SA_RC4columnratioHMD_text.m の逐語移植
     RC柱の断面算定詳細のテキスト出力
     軸力(N)＋曲げ(MM)，せん断(Q)に対する断面算定
+
+    core: 軸鉄筋 (本数X, 本数Y, 径D, 鋼種SD, 位置mm)。None なら原典どおり
+          (ユーザー承認による原典からの変更 2026-12-08: RC_COLUMN_CORE)
     """
+    _core_y = _rc4_core_dir(core, 'y')
+    _core_z = _rc4_core_dir(core, 'z')
     S = np.atleast_2d(np.asarray(stress, dtype=float))
     QLc = np.atleast_2d(np.asarray(QL, dtype=float))
     HOOP = np.asarray(HOOP, dtype=float).ravel()
@@ -2943,7 +3156,7 @@ def SA_RC4columnratioHMD_text(Form_y, Form_z, ele_length, steelbar_y,
             e[ie] = abs(S[ie, 3]) / S[ie, 0] * 1000
         # 等間隔配筋 SA_RC4_HMD を使用 (原典バグ修正 2026-07-11: RC4_YOSE_FIX)
         M_AL[ie, 0], maxN = SA_RC4_HMD(S[ie, 0], Form_y, steelbar_y,
-                                       HOOP, Fc, timecase)
+                                       HOOP, Fc, timecase, core=_core_y)
         if e[ie] == 0:
             if S[ie, 0] > 0:  # 圧縮
                 ratio_output[ie, 0] = abs(S[ie, 0]) * 10 ** 3 / abs(maxN[0])
@@ -2964,7 +3177,7 @@ def SA_RC4columnratioHMD_text(Form_y, Form_z, ele_length, steelbar_y,
         else:
             e[ie] = abs(S[ie, 4]) / S[ie, 0] * 1000
         M_AL[ie, 1], maxN = SA_RC4_HMD(S[ie, 0], Form_z, steelbar_z,
-                                       HOOP, Fc, timecase)
+                                       HOOP, Fc, timecase, core=_core_z)
         if e[ie] == 0:
             if S[ie, 0] > 0:  # 圧縮
                 ratio_output[ie, 1] = abs(S[ie, 0]) * 10 ** 3 / abs(maxN[0])
@@ -3034,6 +3247,7 @@ def SA_RC4columnratioHMD_text(Form_y, Form_z, ele_length, steelbar_y,
     text.append('*****配筋情報*****')
 
     text.append('主筋配筋　：' + _num2str(num) + '-D' + _num2str(di_main))
+    text.extend(_rc4_core_text(core, SD_main, di_main))  # 軸鉄筋 (あれば)
     if SD_support == 1275:
         if di_support == 10:
             text.append('帯筋：' + _num2str(HOOP[3]) + 'x' + _num2str(HOOP[2])
@@ -3501,11 +3715,17 @@ def SA_RC4TAPERcolumnratioHMD_text(Form_ymin, Form_y, Form_z, ele_length,
                                    steelbar_y, steelbar_z, HOOP, Fc, stress,
                                    timecase, QL, ele_no, section_no,
                                    qup_column, up_column, LOAS_CASE_NAME,
-                                   RCQ, up_slender, section_name):
+                                   RCQ, up_slender, section_name,
+                                   core=None):
     """SA_RC4TAPERcolumnratioHMD_text.m の逐語移植
     RCテーパー柱の断面算定詳細のテキスト出力
     軸力(N)＋曲げ(MM)，せん断(Q)に対する断面算定
+
+    core: 軸鉄筋 (本数X, 本数Y, 径D, 鋼種SD, 位置mm)。None なら原典どおり
+          (ユーザー承認による原典からの変更 2026-12-08: RC_COLUMN_CORE)
     """
+    _core_y = _rc4_core_dir(core, 'y')
+    _core_z = _rc4_core_dir(core, 'z')
     S = np.atleast_2d(np.asarray(stress, dtype=float))
     QLc = np.atleast_2d(np.asarray(QL, dtype=float))
     HOOP = np.asarray(HOOP, dtype=float).ravel()
@@ -3523,7 +3743,7 @@ def SA_RC4TAPERcolumnratioHMD_text(Form_ymin, Form_y, Form_z, ele_length,
         else:
             e[ie] = abs(S[ie, 3]) / S[ie, 0] * 1000
         M_AL[ie, 0], maxN = SA_RC4_HMD(S[ie, 0], Form_y[ie], steelbar_y,
-                                       HOOP, Fc, timecase)
+                                       HOOP, Fc, timecase, core=_core_y)
         if e[ie] == 0:
             if S[ie, 0] > 0:  # 圧縮
                 ratio_output[ie, 0] = abs(S[ie, 0]) * 10 ** 3 / abs(maxN[0])
@@ -3544,7 +3764,7 @@ def SA_RC4TAPERcolumnratioHMD_text(Form_ymin, Form_y, Form_z, ele_length,
         else:
             e[ie] = abs(S[ie, 4]) / S[ie, 0] * 1000
         M_AL[ie, 1], maxN = SA_RC4_HMD(S[ie, 0], Form_z[ie], steelbar_z,
-                                       HOOP, Fc, timecase)
+                                       HOOP, Fc, timecase, core=_core_z)
         if e[ie] == 0:
             if S[ie, 0] > 0:  # 圧縮
                 ratio_output[ie, 1] = abs(S[ie, 0]) * 10 ** 3 / abs(maxN[0])
@@ -3615,6 +3835,7 @@ def SA_RC4TAPERcolumnratioHMD_text(Form_ymin, Form_y, Form_z, ele_length,
     text.append('*****配筋情報*****')
     text.append('主筋配筋　：' + _num2str(num) + '-D' + _num2str(di_main)
                 + '　帯筋　：D' + _num2str(di_support) + '@' + _num2str(pitch))
+    text.extend(_rc4_core_text(core, SD_main, di_main))  # 軸鉄筋 (あれば)
     text.append('　　')
     text.append('　　')
     text.append('*****使用材料（鉄筋およびコンクリート）*****')
@@ -3786,7 +4007,8 @@ def SA_RC4TAPERcolumnratioHMD_text(Form_ymin, Form_y, Form_z, ele_length,
 
 
 def rcw_input_row(sec_no, sections, mode, sd, di, bar_interval, di2,
-                  bar_interval2, num_rebar=2, v_di_alt=0, h_di_alt=0):
+                  bar_interval2, num_rebar=2, v_di_alt=0, h_di_alt=0,
+                  row_pos=0):
     """RCW_input.m の RCWcolumns 1行を作る (ダイアログ→引数化).
 
     mode=1: 鉄筋径とピッチを指定して配筋 (端部補強筋は縦筋の一段太径4本相当を
@@ -3794,14 +4016,23 @@ def rcw_input_row(sec_no, sections, mode, sd, di, bar_interval, di2,
             端部補強筋のピッチ 2 つ分を引いた長さ。原典は壁厚も引いていた
             (RCW_COUNT、旧計算の指定 _nm_legacy で原典どおり))
     mode=2: 端部の曲げ補強筋を指定 (num_rebar=片側本数)
-    sd: 2=ダブル配筋 / 1=シングル配筋
+    sd: 2=ダブル配筋 / 1=シングル配筋 / 3・4=3列・4列配筋 (原典に無い拡張:
+        RCW_ROWS。縦筋・横筋とも壁厚方向に sd 列)
     di/bar_interval: 縦筋径・ピッチ, di2/bar_interval2: 横筋径・ピッチ
 
     RCWcolumns列: [断面番号, タイプ(1|2), 本数, 縦筋径, 列数sd, nh, 横筋径,
                    横筋ピッチ, sd, sd, 縦筋ピッチ] (221014國江11列)
     12・13列目 (原典拡張): 交互配筋の縦筋第2径・横筋第2径 (0=交互なし)
+    14列目 (原典拡張: RCW_ROWS): 4列配筋の内側の列の位置 row_pos
+            (壁面から鉄筋中心まで mm。0=等間隔)
     """
     sections = np.atleast_2d(np.asarray(sections, dtype=float))
+    if sd not in (1, 2, 3, 4):
+        raise ValueError('RCW_input: 配筋の列数は 1〜4 で指定してください '
+                         '(断面番号%s: %s)' % (sec_no, sd))
+    if mode == 2 and sd >= 3 and (num_rebar * 2) % sd != 0:
+        raise ValueError('RCW_input: 端部補強筋の本数 (片側%g本×2) が列数 %d で'
+                         '割り切れません (断面番号%s)' % (num_rebar, sd, sec_no))
     if mode == 1:
         sp_di = bar_table_next_diameter(di)  # 端部補強筋径
         sp_pitch = outf_steelbar_JIS(sp_di) + max(25, 1.5 * sp_di)  # 端部補強筋ピッチ
@@ -3824,12 +4055,12 @@ def rcw_input_row(sec_no, sections, mode, sd, di, bar_interval, di2,
         return [float(sec_no), 1.0, float(sd * nh), float(di), float(sd),
                 float(nh), float(di2), float(bar_interval2), float(sd),
                 float(sd), float(bar_interval),
-                float(v_di_alt), float(h_di_alt)]
+                float(v_di_alt), float(h_di_alt), float(row_pos or 0)]
     elif mode == 2:
         return [float(sec_no), 2.0, float(num_rebar * 2), float(di), float(sd),
                 float(num_rebar * 2 / sd), float(di2), float(bar_interval2),
                 float(sd), float(sd), float(bar_interval),
-                float(v_di_alt), float(h_di_alt)]
+                float(v_di_alt), float(h_di_alt), float(row_pos or 0)]
     raise ValueError('RCW_input: mode は 1(径とピッチ指定) か 2(端部補強筋指定)')
 
 
@@ -3844,8 +4075,14 @@ def RC_ratio_analysis(sectionsize, ele_length, stress, timecase, Fc, ele_no,
                       wall_r, node, element, load_direction, load_no,
                       ij_select, ij_reverse, LOAD_CASE_NAME, w_l, L_43, RCQ,
                       buck_length, pick_section_name, walldesign_index,
-                      method_rcw, wall_r_elem=None):
+                      method_rcw, wall_r_elem=None, imj_rows=None):
     """RC_ratio_analysis.m の逐語移植 (NKD物件で通る経路のみ).
+
+    imj_rows: テーパー断面グループの梁 (テーパー中実角12000) で、検定点
+      (i端・中央・j端) ごとに使う配筋行 (0始まり3個)。指定したときは主筋・
+      あばら筋とも ij_select / ij_reverse の代わりにこの行を使う
+      (ユーザー承認による原典からの変更 2026-12-08: RCBEAM_TAPER_ZONE)。
+      None (既定) なら従来どおり。テーパー中実角の梁以外では使わない。
 
     移植済み経路:
       - RC梁 (中実角断面, sectionsize末尾-1==2000。あばら筋のピッチ・本数は
@@ -4091,7 +4328,8 @@ def RC_ratio_analysis(sectionsize, ele_length, stress, timecase, Fc, ele_no,
             # ユーザー承認による原典からの変更 2026-12-08 (RCBEAM_STRP_IMJ):
             # 原典は HOOP = [RCbeams{beam_judge,2}(1,15:17) SD beam_cover] で
             # 常に1行目(i端)。検定点ごとに主筋と同じ規則で行を選ぶ (3x5)
-            HOOP = _rcbeam_strp(rcb2, ij_select, ij_reverse, SD, beam_cover)
+            HOOP = _rcbeam_strp(rcb2, ij_select, ij_reverse, SD, beam_cover,
+                                rows=imj_rows)
             # 上主筋の設定
             if rcb2[0, 4] > 28:
                 SD = 390
@@ -4106,7 +4344,24 @@ def RC_ratio_analysis(sectionsize, ele_length, stress, timecase, Fc, ele_no,
                 return np.vstack([rcb2[r - 1, cols[0] - 1:cols[1]] for r in rows])
 
             # steelbar_u:段数(up)，一段目本数(up)，二段目本数(up)，径D(up)，SD
-            if ij_select == 0:
+            if imj_rows is not None:
+                # ユーザー承認による原典からの変更 2026-12-08 (RCBEAM_TAPER_ZONE):
+                # テーパー断面グループの梁は、グループ全長の L/4 ゾーンで
+                # 検定点ごとに配筋行を選ぶ (ij_select / ij_reverse は使わない)
+                steelbar_u = np.hstack(
+                    [_rows([r + 1 for r in imj_rows], (1, 7)), SD3])
+                # 注記は配筋が行ごとに違うときだけ (あばら筋の未入力行は
+                # _rcbeam_strp が i端の値で読み替えるので違いに数えない)
+                _strp_in = [r for r in (1, 2)
+                            if rcb2[r, 15] > 0 and rcb2[r, 16] > 0]
+                if (np.any(rcb2[:, 0:14] != rcb2[0, 0:14])
+                        or np.any(rcb2[_strp_in, 15:17] != rcb2[0, 15:17])):
+                    RCBEAM_TAPER_ZONE['hit'] = True
+                    _warn('注記: テーパー断面グループの梁のため、配筋の i端・中央・'
+                          'j端 をグループ全長の 0〜1/4・1/4〜3/4・3/4〜1 の位置で'
+                          '切り替えて検定しています (ユーザー承認による原典(MATLAB)'
+                          'からの変更 2026-12-08)')
+            elif ij_select == 0:
                 steelbar_u = np.hstack([rcb2[:, 0:7], SD3])
             else:
                 if ij_reverse == 1:
@@ -4153,7 +4408,11 @@ def RC_ratio_analysis(sectionsize, ele_length, stress, timecase, Fc, ele_no,
                 SD = 295
             SD3 = np.array([[SD], [SD], [SD]], dtype=float)
             # steelbar_d:段数(down)，一段目本数(down)，二段目本数(down)，径D(down)，SD
-            if ij_select == 0:
+            if imj_rows is not None:
+                # (RCBEAM_TAPER_ZONE: 上主筋と同じ行)
+                steelbar_d = np.hstack(
+                    [_rows([r + 1 for r in imj_rows], (8, 14)), SD3])
+            elif ij_select == 0:
                 steelbar_d = np.hstack([rcb2[:, 7:14], SD3])
             else:
                 if ij_reverse == 1:
@@ -4309,6 +4568,13 @@ def RC_ratio_analysis(sectionsize, ele_length, stress, timecase, Fc, ele_no,
             else:
                 SD = 295
             steelbar_y = np.concatenate([RCcol[1:6], [SD, 0]])
+            # 軸鉄筋 (ユーザー承認による原典からの変更 2026-12-08:
+            # RC_COLUMN_CORE)。指定が無ければ None で原典どおり
+            _core = _rc4_core(section_no)
+            _core_y = _rc4_core_dir(_core, 'y')
+            _core_z = _rc4_core_dir(_core, 'z')
+            if _core is not None:
+                _rc4_core_note(_core, section_no)
             # 軸力と強軸周りの許容曲げモーメントに対して検定を行う
 
             e = np.zeros(3)
@@ -4323,7 +4589,7 @@ def RC_ratio_analysis(sectionsize, ele_length, stress, timecase, Fc, ele_no,
                 if steelbar_y[3] > 3:
                     RC4_YOSE_FIX['hit'] = True
                 M, maxN = SA_RC4_HMD(stress[ie, 0], Form_y, steelbar_y,
-                                     HOOP, Fc, timecase)
+                                     HOOP, Fc, timecase, core=_core_y)
 
                 if e[ie] == 0:
                     if stress[ie, 0] > 0:  # 圧縮
@@ -4355,7 +4621,7 @@ def RC_ratio_analysis(sectionsize, ele_length, stress, timecase, Fc, ele_no,
                 if steelbar_z[3] > 3:
                     RC4_YOSE_FIX['hit'] = True
                 M, maxN = SA_RC4_HMD(stress[ie, 0], Form_z, steelbar_z,
-                                     HOOP, Fc, timecase)
+                                     HOOP, Fc, timecase, core=_core_z)
 
                 if e[ie] == 0:
                     if stress[ie, 0] > 0:  # 圧縮
@@ -4386,7 +4652,7 @@ def RC_ratio_analysis(sectionsize, ele_length, stress, timecase, Fc, ele_no,
                     Form_y, Form_z, ele_length, steelbar_y, steelbar_z, HOOP,
                     Fc, stress, timecase, QL, ele_no, section_no,
                     qup_beam_text, up_column, LOAD_CASE_NAME, RCQ,
-                    up_slender, pick_section_name)
+                    up_slender, pick_section_name, core=_core)
 
         elif sectionsize[len(sectionsize) - 2] == 12000:  # 中実角断面<TAPEREED>の検定
             # 剛節架構割増
@@ -4436,6 +4702,13 @@ def RC_ratio_analysis(sectionsize, ele_length, stress, timecase, Fc, ele_no,
             else:
                 SD = 295
             steelbar_y = np.concatenate([RCcol[1:6], [SD, 0]])
+            # 軸鉄筋 (ユーザー承認による原典からの変更 2026-12-08:
+            # RC_COLUMN_CORE)。指定が無ければ None で原典どおり
+            _core = _rc4_core(section_no)
+            _core_y = _rc4_core_dir(_core, 'y')
+            _core_z = _rc4_core_dir(_core, 'z')
+            if _core is not None:
+                _rc4_core_note(_core, section_no)
             # 軸力と強軸周りの許容曲げモーメントに対して検定を行う
 
             e = np.zeros(3)
@@ -4447,7 +4720,7 @@ def RC_ratio_analysis(sectionsize, ele_length, stress, timecase, Fc, ele_no,
                 # NOTE: 原典880行はTAPER分岐では SA_RC4_HMD 直呼び (よせ筋の
                 #       恒真バグは2000分岐のみ)
                 M, maxN = SA_RC4_HMD(stress[ie, 0], Form_y[ie], steelbar_y,
-                                     HOOP, Fc, timecase)
+                                     HOOP, Fc, timecase, core=_core_y)
                 if e[ie] == 0:
                     if stress[ie, 0] > 0:  # 圧縮
                         ratio_output[ie, 0] = abs(stress[ie, 0]) * 10 ** 3 / abs(maxN[0])
@@ -4479,7 +4752,7 @@ def RC_ratio_analysis(sectionsize, ele_length, stress, timecase, Fc, ele_no,
                 else:
                     e[ie] = abs(stress[ie, 4]) / stress[ie, 0] * 1000
                 M, maxN = SA_RC4_HMD(stress[ie, 0], Form_z[ie], steelbar_z,
-                                     HOOP, Fc, timecase)
+                                     HOOP, Fc, timecase, core=_core_z)
                 if e[ie] == 0:
                     if stress[ie, 0] > 0:  # 圧縮
                         ratio_output[ie, 1] = abs(stress[ie, 0]) * 10 ** 3 / abs(maxN[0])
@@ -4509,8 +4782,12 @@ def RC_ratio_analysis(sectionsize, ele_length, stress, timecase, Fc, ele_no,
                     Form_ymin, Form_y, Form_z, ele_length, steelbar_y,
                     steelbar_z, HOOP, Fc, stress, timecase, QL, ele_no,
                     section_no, qup_beam_text, up_column, LOAD_CASE_NAME,
-                    RCQ, up_slender, pick_section_name)
+                    RCQ, up_slender, pick_section_name, core=_core)
         elif sectionsize[len(sectionsize) - 2] == 3000:  # 中実丸断面の検定
+            if _rc4_core(section_no) is not None:
+                # 軸鉄筋 (RC_COLUMN_CORE) は矩形柱だけの対応
+                _warn('注記: RC丸柱(断面%g)の軸鉄筋の指定は未対応のため、'
+                      '考慮せずに検定しています' % float(section_no))
             stress = (stress - QL) * up_column + QL
             QL = QL[:, 1:3]
             Fc = np.array([Fc[1], 0.0])  # 普通コンとする
@@ -4678,6 +4955,9 @@ def RC_ratio_analysis(sectionsize, ele_length, stress, timecase, Fc, ele_no,
             else:
                 v_di_alt = 0.0
                 h_di_alt = 0.0
+            # 4列配筋の内側の列の位置 (14列目、0=等間隔。原典拡張: RCW_ROWS)
+            row_pos = (float(RCWcolumns[wj, 13])
+                       if RCWcolumns.shape[1] >= 14 else 0.0)
 
             if walldesign_index == 1:  # 耐力壁付きラーメンの壁
                 Fc = np.array([Fc[1], 0.0])  # 普通コンとする
@@ -4708,7 +4988,8 @@ def RC_ratio_analysis(sectionsize, ele_length, stress, timecase, Fc, ele_no,
                                          HOOP, Fc, timecase,
                                          v_di_alt=v_di_alt,
                                          by_rows=_rcw_rows_by(
-                                             RCWcolumns[wj, 4], sectionsize[0]))
+                                             RCWcolumns[wj, 4], sectionsize[0],
+                                             HOOP, RCWcolumns[wj, 3], row_pos))
                     if e[ie] == 0:
                         if stress[ie, 0] > 0:  # 圧縮
                             ratio_output[ie, 0] = abs(stress[ie, 0]) * 10 ** 3 / abs(maxN[0])
@@ -4775,7 +5056,7 @@ def RC_ratio_analysis(sectionsize, ele_length, stress, timecase, Fc, ele_no,
                         timecase, QL, ele_no, section_no, qup_wall, reduction,
                         LOAD_CASE_NAME, Form_Q, WL_ef, sectionsize, RCQ,
                         pick_section_name, walldesign_index, v_pitch, v_num,
-                        v_di_alt=v_di_alt, h_di_alt=h_di_alt)
+                        v_di_alt=v_di_alt, h_di_alt=h_di_alt, row_pos=row_pos)
 
             elif walldesign_index == 2:  # 壁式の壁
                 Fc = np.array([Fc[1], 0.0])  # 普通コンとする
@@ -4811,7 +5092,8 @@ def RC_ratio_analysis(sectionsize, ele_length, stress, timecase, Fc, ele_no,
                                          HOOP, Fc, timecase,
                                          v_di_alt=v_di_alt,
                                          by_rows=_rcw_rows_by(
-                                             RCWcolumns[wj, 4], sectionsize[0]))
+                                             RCWcolumns[wj, 4], sectionsize[0],
+                                             HOOP, RCWcolumns[wj, 3], row_pos))
                     if e[ie] == 0:
                         if stress[ie, 0] > 0:  # 圧縮
                             ratio_output[ie, 0] = abs(stress[ie, 0]) * 10 ** 3 / abs(maxN[0])
@@ -4923,7 +5205,8 @@ def RC_ratio_analysis(sectionsize, ele_length, stress, timecase, Fc, ele_no,
                         timecase, QL, ele_no, section_no, qup_wall, reduction,
                         LOAD_CASE_NAME, Form_Q, WL_ef, sectionsize, RCQ,
                         pick_section_name, walldesign_index, v_pitch, v_num,
-                        method_rcw, v_di_alt=v_di_alt, h_di_alt=h_di_alt)
+                        method_rcw, v_di_alt=v_di_alt, h_di_alt=h_di_alt,
+                        row_pos=row_pos)
         else:
             raise ValueError('ERROR:RC壁断面形状設定ミス (断面番号%d)'
                              % int(section_no))
